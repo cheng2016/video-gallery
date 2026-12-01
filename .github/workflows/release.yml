@@ -67,7 +67,7 @@ jobs:
             **三步：扫盘 → 封面墙 → 点播**
 
             1. 解压后双击 `Start-VideoGallery.bat`
-            2. 浏览器打开 http://127.0.0.1:8765
+            2. 浏览器打开 http://127.0.0.1:12345
             3. 选盘 →「扫描所选盘」
 
             推荐安装 ffmpeg：`winget install ffmpeg`（封面与转码需要）

@@ -15,7 +15,7 @@ def register(app) -> None:
     @app.route("/api/share", methods=["GET", "POST"])
     def api_share():
         """局域网分享开关（服务常驻绑定，由访问控制即时开关）。"""
-        port = int(STATE.get("bind_port") or 8765)
+        port = int(STATE.get("bind_port") or 12345)
         if request.method == "POST":
             data = request.get_json(silent=True) or {}
             enabled = bool(data.get("lan"))

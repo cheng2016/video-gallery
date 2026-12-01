@@ -29,7 +29,7 @@ STATE: dict = {
     "convert_jobs": {},  # job_id -> job dict
     "cover_jobs": {},  # job_id -> cover-seek job dict
     "bind_host": "127.0.0.1",
-    "bind_port": 8765,
+    "bind_port": 12345,
     "lan_share": False,
     "disk_libs": {},  # root_key -> {root, cache_dir, by_id, updated} 跨盘历史/续播
     "mounted_roots": [],  # 多根目录：统一片库挂载列表

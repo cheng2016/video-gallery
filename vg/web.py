@@ -1650,7 +1650,7 @@ def api_tree():
             "has_ffmpeg": bool(STATE["ffmpeg"]),
             "ffmpeg_rm": STATE.get("ffmpeg_rm"),
         "bind_host": STATE.get("bind_host") or "127.0.0.1",
-        "bind_port": int(STATE.get("bind_port") or 8765),
+        "bind_port": int(STATE.get("bind_port") or 12345),
         "lan_share": bool(STATE.get("lan_share")),
         "lan_urls": lan_urls(),
         "privacy": privacy_snapshot(),

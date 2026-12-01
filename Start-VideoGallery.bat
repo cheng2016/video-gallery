@@ -16,7 +16,7 @@ if not exist "_internal\" (
 
 echo ========================================
 echo  Local Video Gallery
-echo  Default URL: http://127.0.0.1:8765
+echo  Default URL: http://127.0.0.1:12345
 echo  Busy ports are skipped automatically.
 echo  Close this window to stop.
 echo ========================================

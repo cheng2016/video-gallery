@@ -53,7 +53,7 @@ if not exist "app.py" (
 
 echo.
 echo Starting local video gallery ...
-echo Browser will open the local URL (default port 8765; busy ports are skipped).
+echo Browser will open the local URL (default port 12345; busy ports are skipped).
 echo Close this window to stop the server.
 echo.
 

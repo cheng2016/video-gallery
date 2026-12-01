@@ -27,7 +27,7 @@ from vg.web import app
 from vg import bootlog
 
 APP_ID = "video-gallery"
-DEFAULT_PORT = 8765
+DEFAULT_PORT = 12345
 PORT_TRIES = 30
 
 
@@ -214,7 +214,7 @@ def main():
         type=int,
         default=None,
         metavar="N",
-        help="端口，默认 8765；被占用时自动换下一个。指定则固定该端口",
+        help="端口，默认 12345；被占用时自动换下一个。指定则固定该端口",
     )
     parser.add_argument(
         "--host",

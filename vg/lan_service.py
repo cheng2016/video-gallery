@@ -7,7 +7,7 @@ from vg.state import STATE
 
 
 def lan_urls() -> list[str]:
-    port = int(STATE.get("bind_port") or 8765)
+    port = int(STATE.get("bind_port") or 12345)
     urls = [f"http://127.0.0.1:{port}"]
     if STATE.get("lan_share"):
         for ip in list_lan_ipv4():

@@ -46,7 +46,7 @@ echo Done: dist\VideoGallery\
 echo.
 echo IMPORTANT: keep VideoGallery.exe and _internal\ together.
 echo Prefer: double-click Start-VideoGallery.bat  (not only the exe)
-echo If exe flashes and closes, usually port 8765 is already in use -
+echo If exe flashes and closes, usually port 12345 is already in use -
 echo close the other black window, then try again.
 echo ffmpeg is NOT bundled - recommend: winget install ffmpeg
 echo.
