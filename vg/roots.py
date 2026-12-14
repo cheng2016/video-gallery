@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Multi-root library: mount several folders into one catalog."""
+"""多根片库：把多个文件夹挂进同一份目录树。"""
 from __future__ import annotations
 
 import hashlib
@@ -28,23 +28,22 @@ from vg.util import log
 
 _roots_lock = threading.RLock()
 
-# Cache the expensive multi-root merge result so repeated API calls during a
-# scan don't rebuild the same merged list every time.  Keyed by (lib_gen, …)
-# which auto-invalidates whenever _publish_live() bumps the generation.
+# 缓存昂贵的多根合并结果，避免扫盘期间反复 API 调用每次重复合并。
+# 键含 lib_gen 等；_publish_live() 抬世代后会自动失效。
+# OrderedDict：既保留插入顺序，又方便做简单 LRU 淘汰。
 _scope_merge_cache: OrderedDict[tuple, list[dict]] = OrderedDict()
 _scope_merge_cache_lock = threading.Lock()
 _SCOPE_MERGE_CACHE_MAX = 4
-_SCOPE_MERGE_CACHE_TTL = 2.0  # seconds – reuse even when lib_gen changes
+_SCOPE_MERGE_CACHE_TTL = 2.0  # 秒：即便 lib_gen 变了也可短时复用
 _scope_merge_last_time: float = 0.0
 _scope_merge_last_result: list[dict] = []
 
 
 def _root_compare_key(root: Path | str | None) -> str:
-    """Cheap comparison key for roots already stored as absolute paths.
+    """给已是绝对路径的根目录做便宜比较键。
 
-    Do not call ``Path.resolve()`` for every catalog row on a foreground
-    request: under ffmpeg/ffprobe disk load that turns an O(n) memory filter
-    into seconds of filesystem I/O.
+    前台请求里不要对每一行片库都 ``Path.resolve()``：磁盘忙于 ffmpeg/ffprobe 时，
+    一次 O(n) 内存过滤会变成数秒文件系统 I/O。
     """
     raw = str(root or "").strip()
     if not raw:
@@ -53,7 +52,7 @@ def _root_compare_key(root: Path | str | None) -> str:
 
 
 def root_label(root: Path | str) -> str:
-    """Short human label, e.g. D:电影 / E:动漫."""
+    """给人看的短标签，如 D:电影 / E:动漫。"""
     try:
         p = Path(root).resolve()
     except OSError:
@@ -90,6 +89,11 @@ def set_mounted_roots(
     *,
     drop_offline: bool = True,
 ) -> list[str]:
+    """写入挂载根列表。drop_offline 时丢掉当前不是目录的路径。
+
+    会更新 STATE 的 mounted_roots，并把 primary（或第一项）设为当前根与缓存目录，
+    然后写入偏好。返回清洗后的路径。
+    """
     cleaned: list[str] = []
     seen: set[str] = set()
     for r in roots:
@@ -134,10 +138,10 @@ def set_mounted_roots(
 
 
 def activate_mount(path: str | Path) -> list[str]:
-    """Add/activate one root without dropping other mounts (even if offline).
+    """加入或激活一个根，且不丢掉其他挂载（即使暂时离线）。
 
-    Rescan/join-library must never shrink the mounted set just because another
-    disk briefly fails ``is_dir()`` — that made other disks vanish from the UI.
+    重扫或加入片库不能因为另一块盘瞬间 is_dir() 失败就缩小挂载集合——
+    否则其他盘会从界面消失。会改 STATE 并写入偏好。
     """
     try:
         root = Path(path).expanduser().resolve()
@@ -677,13 +681,11 @@ def publish_unified_library(
     reason: str = "publish",
     refresh_tree: bool = True,
 ) -> int:
-    """Merge mounted roots into STATE videos/indexes.
+    """把已挂载的根合并进 STATE 的视频列表和索引，返回合并后的条数。
 
-    ``heavy=False`` skips the duplicate pass inside ``compute_catalog`` for
-    speed, but this path always rebuilds ``merged`` from per-disk catalog
-    copies that omit runtime ``dup`` badges. After a light rebuild we remake
-    badges (signature cache keeps this cheap). ``refresh_tree=False`` keeps
-    the existing folder tree when only media metadata changed.
+    heavy=False 时跳过 compute_catalog 里的重复检测以求快，但这里的 merged
+    来自各盘目录副本，上面没有运行时的 dup 标记。轻量重建后会补一次标记
+    （签名缓存所以不贵）。refresh_tree=False 时只改了媒体元数据，保留现有目录树。
     """
     publish_started = time.perf_counter()
     from vg.diagnostics import emit as _pub_emit
@@ -767,15 +769,9 @@ def publish_unified_library(
     except OSError:
         pass
 
-    # Pre-classify taxonomy (themes/backgrounds) AND genres in parallel so the
-    # first tree_build after publish does not pay the full cold-classification
-    # cost.  Previously taxonomy alone was ~875ms; after taxonomy was fixed,
-    # genres became the bottleneck at ~971ms (2526/2785 videos had empty
-    # genres and ``ensure_video_genres`` re-ran detect_genres on every call):
-    #     [PERF] tree_build_facets_breakdown ...
-    #         genre_ms=971.6 genre_hits=259 genre_misses=2526 taxonomy_ms=3.7
-    # Both classifiers are pure functions (regex + unicodedata, release GIL
-    # in C calls), so the thread pool achieves real parallelism here.
+    # 发布前并行补题材和类型，免得第一次建树现场做冷分类。
+    # 只补题材不够：类型空着时建树仍会逐条重跑。两者都是纯函数
+    # （正则 + unicodedata，C 调用会放 GIL），线程池在这里能真正并行。
     try:
         from concurrent.futures import ThreadPoolExecutor
         from vg.genres import ensure_video_genres, GENRES_VERSION
@@ -876,9 +872,8 @@ def publish_unified_library(
             elapsed_ms=(time.perf_counter() - tree_refresh_started) * 1000.0,
         )
     else:
-        # Thumbnail finalization changes card metadata, not folder membership.
-        # Keep the already published tree and record that the rebuild was
-        # intentionally skipped for later startup-log inspection.
+        # 预览图收尾只改卡片元数据，不改文件夹归属。
+        # 保留已发布的目录树，并记下这次是故意跳过的，方便事后看启动日志。
         from vg.diagnostics import emit
 
         emit(
@@ -902,8 +897,7 @@ def publish_unified_library(
         full_hash_disabled=True,
     )
 
-    # Restore duplicate badges from the catalog using size + sampled
-    # fingerprint only. Full-content hashing is intentionally disabled.
+    # 只用大小 + 抽样指纹恢复重复标记。故意不做全文哈希。
     size_counts: dict[int, int] = {}
     eligible_rows = 0
     missing_sig_rows = 0
@@ -951,10 +945,8 @@ def publish_unified_library(
     remade_after_light = False
     try:
         rebuild_indexes(merged, heavy=heavy)
-        # Light publishes copy rows from disk_libs without runtime dup_* fields.
-        # Skipping remake left duplicate_rows=0 after thumbnail_finalize even
-        # though the prior heavy publish had just marked dozens of badges
-        # (see logs: heavy publish → 34 dups, light finalize → 0 dups).
+        # 轻量发布从 disk_libs 拷贝行，上面没有运行时的 dup_* 字段。
+        # 不补标记的话，预览图收尾后重复行会变成 0，尽管刚才的重量发布刚刚标过。
         if not heavy:
             from vg.duplicates import mark_duplicates
 
@@ -1029,12 +1021,10 @@ def publish_unified_library(
     except Exception:
         pass
     STATE["lib_gen"] = int(STATE.get("lib_gen") or 0) + 1
-    # Warm on-disk cache for facets + per-scope folder trees.
-    # ``rebuild_indexes`` already ran ``save_facets_disk_cache`` via
-    # apply_catalog_to_state, so here we only persist the folder trees:
-    #   (a) the lib="all" merged multi-disk tree (STATE["tree"] above),
-    #   (b) one tree per individual lib so single-disk selections on the
-    #       sidebar also skip the O(N) tree build.
+    # 预热磁盘上的分面缓存和各范围目录树。
+    # rebuild_indexes 已经通过 apply_catalog_to_state 写过 facets 缓存，
+    # 这里只落目录树：(a) 全部盘合并树（上面的 STATE["tree"]）；
+    # (b) 每个单盘一棵，侧栏选单盘时也不必再做 O(N) 建树。
     try:
         from vg.catalog_cache import (
             emit_save_log,
@@ -1048,18 +1038,13 @@ def publish_unified_library(
         all_tree = STATE.get("tree") or {}
         merged_count = len(merged)
         warm_stats_list: list[dict] = []
-        # The cache signature includes the mounted roots, catalog mtimes and
-        # video count.  A valid existing payload therefore represents the
-        # exact tree for this publish and does not need to be rewritten.  The
-        # old unconditional write added ~80-115 ms to every warm restart and
-        # needlessly changed the cache file mtime.  Keep the write on cache
-        # misses/signature changes, while emitting the skip reason below so a
-        # future regression is visible in startup logs.
+        # 缓存签名含挂载根、目录 mtime 和视频条数。已有的有效载荷就是这次发布的那棵树，不必重写。
+        # 以前无条件写会给每次热启动加大约 80–115ms，还白白改掉缓存文件的 mtime。
+        # 只在未命中或签名变化时写；下面会打出跳过原因，方便以后从启动日志里发现回退。
         if refresh_tree and all_tree and merged_count and not tree_from_disk:
             st = save_tree_disk_cache("", all_tree, merged_count, only_if_missing=True)
             warm_stats_list.append(st)
-        # (b) per lib (take unique libs from merged videos to cover only the
-        # disks that actually contributed videos this publish)
+        # (b) 每个盘：只取这次发布真正贡献了视频的盘。
         seen_libs: set[str] = set()
         for v in merged:
             s = str(v.get("_lib_root") or v.get("root") or "")
@@ -1102,9 +1087,7 @@ def publish_unified_library(
                     )
                     warm_stats_list.append(st)
         overall_ms = (_cache_t.perf_counter() - _warm_started) * 1000.0
-        # Aggregate stats into a single PERF line so log scanning tools can
-        # answer "did the cache layer save work on this restart?" with one
-        # search token.
+        # 汇总成一条性能日志。搜一个事件名就能回答：这次重启缓存层有没有省下写入。
         written = sum(1 for s in warm_stats_list if s.get("bytes_written"))
         skipped = sum(1 for s in warm_stats_list if s.get("skip_reason"))
         emit_save_log(
@@ -1125,8 +1108,7 @@ def publish_unified_library(
             merged_count=merged_count,
             libs=sorted(seen_libs),
         )
-        # One detailed line per scope — not force=True to avoid spam.  Still
-        # useful for targeted debug if full logging is on.
+        # 每个范围再打一行明细。不强制写出，避免刷屏；开全量日志时仍可用来对症排查。
         for st in warm_stats_list:
             ev = st.pop("event", "tree_disk_cache_save")
             if st.get("bytes_written"):
@@ -1137,7 +1119,7 @@ def publish_unified_library(
         from vg.diagnostics import error
 
         error("publish_tree_disk_cache_warm_unexpected_exception", exc)
-    # Clear live scan snapshot once the unified catalog is published.
+    # 统一目录已经发布，清掉扫描中的活快照。
     if STATE.get("scan_live") is not None:
         STATE["scan_live"] = None
     if STATE.get("scan_root"):
@@ -1163,7 +1145,7 @@ def publish_unified_library(
 
 
 def on_scan_finished(root: Path | str, videos: list[dict]) -> None:
-    """Publish the completed root snapshot before merging mounted libraries."""
+    """先把扫完的这一盘快照入库，再按挂载集合决定要不要合并发布。"""
     try:
         root_s = _norm_root_str(root)
     except Exception:
@@ -1178,7 +1160,7 @@ def on_scan_finished(root: Path | str, videos: list[dict]) -> None:
             set_mounted_roots([root_s], primary=root_s)
         mounts = get_mounted_roots()
     if len(mounts) == 1:
-        # Still merge if other disks remain archived in memory.
+        # 内存里若还留着其他盘的归档，即使当前只挂了一块也要合并。
         other_libs = [
             key
             for key in (STATE.get("disk_libs") or {})
@@ -1186,7 +1168,7 @@ def on_scan_finished(root: Path | str, videos: list[dict]) -> None:
             and ((STATE.get("disk_libs") or {}).get(key) or {}).get("by_id")
         ]
         if other_libs:
-            # Restore mounts that were dropped, then publish the full catalog.
+            # 把被丢掉的挂载补回来，再发布完整片库。
             restored = list(mounts)
             for key in other_libs:
                 if key.lower() not in {m.lower() for m in restored}:
@@ -1205,7 +1187,11 @@ def on_scan_finished(root: Path | str, videos: list[dict]) -> None:
 
 
 def add_mount(path: str | Path, scan_if_needed: bool = True) -> tuple[bool, str]:
-    """Add a folder to the unified library (keep existing mounts)."""
+    """把一个文件夹加入统一片库，并保留已有挂载。
+
+    已有该盘索引则立刻发布；否则按 scan_if_needed 决定只登记还是开始扫描。
+    返回 (是否成功, 给界面看的说明)。
+    """
     try:
         root = Path(path).expanduser().resolve()
     except OSError as e:
@@ -1236,6 +1222,7 @@ def add_mount(path: str | Path, scan_if_needed: bool = True) -> tuple[bool, str]
 
 
 def remove_mount(path: str | Path) -> tuple[bool, str]:
+    """从挂载集合移除一个根。没有剩余根时清空片库和索引；否则重新发布。返回 (是否成功, 说明)。"""
     try:
         root_s = _norm_root_str(path)
     except Exception:

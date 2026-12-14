@@ -140,7 +140,10 @@ def history_thumbnail_fixture_script(scenario):
     html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
     functions = []
     for start, end in [
-        ("function loadPlayProgressMap(", "function getPlayRow("),
+        ("function loadPlayProgressMap(", "function playProgressThreshold("),
+        ("function playProgressThreshold(", "function playProgressNearEnd("),
+        ("function playProgressNearEnd(", "function getPlayProgress("),
+        ("function getPlayProgress(", "function getPlayRow("),
         ("function historyHints(", "function beginPlaybackOperation("),
         ("function historyEntries(", "async function renderContinueBar("),
         ("async function renderContinueBar(", "    loadUiPrefs();"),

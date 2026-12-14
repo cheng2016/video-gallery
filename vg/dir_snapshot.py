@@ -30,6 +30,20 @@ def _mtime_ns(st: os.stat_result) -> int:
 
 
 def _rel_key(root: Path, path: Path) -> str:
+    """Return a stable snapshot key without resolving every directory.
+
+    Snapshot verification calls this once per visited directory.  Resolving
+    both paths through the filesystem for every call adds substantial latency
+    on large Windows trees.  The scanner already skips link-like directories,
+    so a lexical relative path is sufficient here.  Keep the old resolved
+    fallback for paths on different drives or unusual filesystem entries.
+    """
+    try:
+        rel = os.path.relpath(os.fspath(path), os.fspath(root))
+        if rel not in ("", ".") and rel != os.pardir and not rel.startswith(os.pardir + os.sep):
+            return rel.replace(os.sep, "/")
+    except (OSError, ValueError, TypeError):
+        pass
     try:
         rel = Path(path).resolve().relative_to(Path(root).resolve())
     except (OSError, ValueError):

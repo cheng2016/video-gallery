@@ -2377,10 +2377,16 @@
       "lan_share_ui_sync",
       "lan_share_boot",
       "lan_share_click",
+      // 播放历史：保存/跳过/失败必须可诊断（否则只能靠 player_closed 猜）。
+      "play_progress_saved",
+      "play_progress_skipped",
+      "play_progress_error",
+      "history_loaded",
     ]);
     const CLIENT_LOG_LOOP_EVENTS = new Set([
       // High-frequency ticks that are still useful (rate-limited). Layout
       // geometry dumps (filter_layout / sticky_layout / scroll_tick) are gone.
+      "play_progress_saved",
     ]);
     const clientLogLastSent = new Map();
 
@@ -2648,12 +2654,30 @@
       }
     }
 
+    // 短片（微信缓存那种十几秒）用更低门槛；长片仍约 5 秒才记进度。
+    // 写入与续播列表必须用同一套阈值，且比较用 >=，避免 floor(t)===5 写了却不展示。
+    function playProgressThreshold(duration) {
+      const dur = Number(duration) || 0;
+      if (dur > 0 && dur <= 30) return Math.min(2, Math.max(1, dur * 0.12));
+      if (dur > 30 && dur <= 120) return 3;
+      return 5;
+    }
+
+    function playProgressNearEnd(t, duration) {
+      const dur = Number(duration) || 0;
+      const pos = Number(t) || 0;
+      if (!(dur > 0) || !(pos > 0)) return false;
+      if (dur <= 30) return pos >= Math.max(dur - 1.5, dur * 0.85);
+      return pos >= Math.max(dur - 5, dur * 0.92);
+    }
+
     function getPlayProgress(id) {
       const m = loadPlayProgressMap();
       const row = m[id];
       if (!row) return 0;
       if (row.done) return 0;
-      if (!(row.t > 5)) return 0;
+      const threshold = playProgressThreshold(row.duration);
+      if (!((Number(row.t) || 0) >= threshold)) return 0;
       return Number(row.t) || 0;
     }
 
@@ -2662,15 +2686,36 @@
       return m[id] || null;
     }
 
-    function savePlayProgress(id, t, duration, meta) {
-      if (!id) return;
+    function savePlayProgress(id, t, duration, meta, source) {
+      if (!id) {
+        clientLog("play_progress_skipped", {
+          reason: "missing_id",
+          source: source || "unknown",
+        }, "WARN");
+        return;
+      }
+      const pos = Number(t) || 0;
+      const dur = Number(duration) || 0;
+      const threshold = playProgressThreshold(dur);
+      const nearEnd = playProgressNearEnd(pos, dur);
+      const src = source || "unknown";
       try {
         const m = loadPlayProgressMap();
-        const dur = Number(duration) || 0;
-        const nearEnd = dur > 30 && t >= dur - 5;
-        if (t < 5 && !nearEnd) {
-          // 刚开始不算
-          if (!m[id]) return;
+        const hadRow = !!m[id];
+        if (pos < threshold && !nearEnd) {
+          // 刚开始不算：短片约 2s，长片约 5s。
+          if (!hadRow) {
+            clientLog("play_progress_skipped", {
+              video_id: id,
+              reason: "below_threshold",
+              source: src,
+              t: Number(pos.toFixed(2)),
+              duration: Number(dur.toFixed(2)),
+              threshold: Number(threshold.toFixed(2)),
+              near_end: nearEnd,
+            });
+            return;
+          }
         }
         const prev = m[id] || {};
         const root = (meta && meta.root) || prev.root || state.root || "";
@@ -2681,22 +2726,40 @@
           root,
           rel,
         };
+        let saved = false;
+        let done = false;
         if (nearEnd) {
           m[id] = {
-            t: Math.floor(dur || t),
+            t: Math.floor(dur || pos),
             duration: Math.floor(dur),
             updated: Date.now(),
             done: true,
             ...baseMeta,
           };
-        } else if (t >= 5) {
+          saved = true;
+          done = true;
+        } else if (pos >= threshold) {
           m[id] = {
-            t: Math.floor(t),
+            // 保留一位小数，避免 5.2 被 floor 成 5 后卡在「写入够门槛、展示因 >5 被滤掉」。
+            t: Math.round(pos * 10) / 10,
             duration: Math.floor(dur),
             updated: Date.now(),
             done: false,
             ...baseMeta,
           };
+          saved = true;
+        }
+        if (!saved) {
+          clientLog("play_progress_skipped", {
+            video_id: id,
+            reason: "no_update",
+            source: src,
+            t: Number(pos.toFixed(2)),
+            duration: Number(dur.toFixed(2)),
+            threshold: Number(threshold.toFixed(2)),
+            had_row: hadRow,
+          });
+          return;
         }
         const keys = Object.keys(m);
         if (keys.length > 300) {
@@ -2704,8 +2767,28 @@
           for (let i = 0; i < keys.length - 300; i++) delete m[keys[i]];
         }
         localStorage.setItem(PLAY_PROG_KEY, JSON.stringify(m));
+        clientLog("play_progress_saved", {
+          video_id: id,
+          source: src,
+          t: m[id].t,
+          duration: m[id].duration,
+          done,
+          near_end: nearEnd,
+          threshold: Number(threshold.toFixed(2)),
+          created: !hadRow,
+          entries: Object.keys(m).length,
+          root,
+        });
         renderContinueBar();
-      } catch (_) {}
+      } catch (err) {
+        clientLog("play_progress_error", {
+          video_id: id,
+          source: src,
+          t: Number(pos.toFixed(2)),
+          duration: Number(dur.toFixed(2)),
+          error: String(err && (err.message || err) || "unknown").slice(0, 240),
+        }, "ERROR");
+      }
     }
 
     function historyHints(rows) {
@@ -3015,7 +3098,11 @@
       const m = loadPlayProgressMap();
       let rows = Object.keys(m).map((id) => ({ id, ...(m[id] || {}) }));
       if (kind === "resume") {
-        rows = rows.filter((r) => !r.done && (r.t || 0) > 5);
+        rows = rows.filter((r) => {
+          if (r.done) return false;
+          const threshold = playProgressThreshold(r.duration);
+          return (Number(r.t) || 0) >= threshold;
+        });
       } else if (kind === "done") {
         rows = rows.filter((r) => r.done);
       }
@@ -8463,9 +8550,33 @@
       }
       playProgressTimer = setInterval(() => {
         if (!currentPlayId || !video || video.paused) return;
-        savePlayProgress(currentPlayId, video.currentTime || 0, video.duration || 0, currentPlayMeta);
+        savePlayProgress(
+          currentPlayId,
+          video.currentTime || 0,
+          video.duration || 0,
+          currentPlayMeta,
+          "tick"
+        );
       }, 4000);
     }
+
+    function flushPlayProgress(source) {
+      const video = $("player");
+      if (!currentPlayId || !video) return;
+      savePlayProgress(
+        currentPlayId,
+        video.currentTime || 0,
+        video.duration || 0,
+        currentPlayMeta,
+        source || "flush"
+      );
+    }
+
+    // 刷新/关页时也落盘，避免只靠关闭按钮；休眠唤醒前的未保存进度也靠这里兜底。
+    window.addEventListener("pagehide", () => flushPlayProgress("pagehide"));
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushPlayProgress("hidden");
+    });
 
     function formatResumeTime(sec) {
       const s = Math.floor(sec || 0);
@@ -8478,7 +8589,7 @@
 
     function resumePlayback(video, id) {
       const t = getPlayProgress(id);
-      if (!(t > 5)) return;
+      if (!(t > 0)) return;
       const seek = () => {
         try {
           if (video.duration && t < video.duration - 2) {
@@ -8701,7 +8812,13 @@
         } catch (_) {}
       }
       if (currentPlayId && video) {
-        savePlayProgress(currentPlayId, video.currentTime || 0, video.duration || 0, currentPlayMeta);
+        savePlayProgress(
+          currentPlayId,
+          video.currentTime || 0,
+          video.duration || 0,
+          currentPlayMeta,
+          "close"
+        );
       }
       destroyHls();
       stopProbePoll();
@@ -9690,11 +9807,20 @@
       const allRows = historyEntries("recent");
       const entries = historyEntries(histKind);
       const rows = entries.slice(0, 80);
-      $("histResumeCount").textContent = String(allRows.filter((r) => !r.done && r.t > 5).length);
-      $("histDoneCount").textContent = String(allRows.filter((r) => r.done).length);
+      const resumeCount = historyEntries("resume").length;
+      const doneCount = allRows.filter((r) => r.done).length;
+      $("histResumeCount").textContent = String(resumeCount);
+      $("histDoneCount").textContent = String(doneCount);
       $("histTotalCount").textContent = String(allRows.length);
       $("histVisibleCount").textContent = String(rows.length);
       $("histClearBtn").disabled = !allRows.length;
+      clientLog("history_loaded", {
+        kind: histKind,
+        total: allRows.length,
+        resume: resumeCount,
+        done: doneCount,
+        visible: rows.length,
+      });
       $("historyHint").textContent = entries.length > rows.length
         ? `按最近播放时间排序，显示最新 ${rows.length} 条 / 共 ${entries.length} 条。`
         : "按最近播放时间排序，点击条目继续播放；已看完的视频会从头播放。";

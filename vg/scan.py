@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Video scanning, indexing, and thumbnail batch jobs."""
+"""扫盘、建索引，以及批量补预览图。"""
 from __future__ import annotations
 
 import json
@@ -75,9 +75,8 @@ from vg.media import (
 )
 from vg.signatures import file_fingerprint
 
-# Backward-compatible import for callers/tests that used the former private
-# helper location. Scanning itself defers signature sampling to the final
-# duplicate-candidate stage.
+# 兼容旧调用方/测试曾从本模块导入私有指纹函数。
+# 扫盘本身把指纹采样推迟到最后的「疑似重复」阶段，避免遍历时全量读文件。
 _file_fingerprint = file_fingerprint
 
 
@@ -96,15 +95,16 @@ def _same_root(a: str | Path | None, b: str | Path | None) -> bool:
 
 SCAN_WALK_JOB_CAP = 64
 SCAN_WALK_SPLIT_MIN_CHILDREN = 8
-# Fuse only — initial expand keeps splitting fat nodes until job_cap / balance,
-# instead of stopping at depth 2.
+# 仅 fuse：初始展开会持续拆胖节点直到触及 job_cap / 负载均衡，
+# 而不是死停在深度 2。
 SCAN_WALK_SPLIT_MAX_DEPTH = 32
 
 
 def directory_walk_workers(cpus: int | None, *, top_dirs: int, background: bool) -> int:
-    """Thread count for one directory walk.
+    """一次目录遍历用多少线程。不改全局状态。
 
-    Full scans and quiet incremental checks both use logical CPUs minus 2.
+    全量扫描和安静的增量核对都用「逻辑核减 2」，把核留给界面。
+    没有待扫的顶层目录时退回单线程。background 不改变这个数。
     """
     logical = max(1, int(cpus or 1))
     if top_dirs <= 0:
@@ -113,7 +113,7 @@ def directory_walk_workers(cpus: int | None, *, top_dirs: int, background: bool)
 
 
 def _scan_walk_child_dirs(path: Path) -> list[str]:
-    """Immediate subdirectories that the scanner would actually enter."""
+    """扫描器真正会进入的直接子目录：跳过隐藏目录、跳过名单和链接。"""
     try:
         names = os.listdir(path)
     except OSError:
@@ -124,8 +124,8 @@ def _scan_walk_child_dirs(path: Path) -> list[str]:
             continue
         child = path / name
         try:
-            # Windows ``Users\\All Users`` is a junction into ProgramData.
-            # Expanding it duplicates thousands of dirs and is never video.
+            # Windows 的 Users\All Users 是指向 ProgramData 的 junction。
+            # 展开会复制成千上万个目录，而且里面没有视频。
             if child.is_symlink() or (hasattr(child, "is_junction") and child.is_junction()):
                 continue
             if child.is_dir():
@@ -175,7 +175,7 @@ def _scandir_files_and_dirs(
 
 
 class _DirStealQueue:
-    """Shared directory queue with idle wait so workers can steal subtrees."""
+    """共享目录队列。工人空闲时等待，方便从别人手里偷子树。"""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
@@ -235,10 +235,10 @@ def _run_stolen_directory_walk(
     on_plan=None,
     on_observed=None,
 ) -> int:
-    """Walk ``seeds`` with work stealing. ``visit(dirpath, filenames)`` per dir.
+    """用工作窃取遍历 seeds。每个目录调用一次 visit(dirpath, filenames)。
 
-    When a directory has 2+ children and the global queue is hungry, siblings
-    are pushed for idle workers. Returns how many subtrees were stolen.
+    某目录有 2 个以上子目录、且全局队列吃不饱时，把兄弟目录推给空闲工人。
+    返回被偷走的子树数量。
     """
     workers = max(1, int(workers or 1))
     steal_count = 0
@@ -316,15 +316,12 @@ def expand_scan_walk_jobs(
     split_min_children: int = SCAN_WALK_SPLIT_MIN_CHILDREN,
     job_cap: int = SCAN_WALK_JOB_CAP,
 ) -> tuple[list[tuple[str, Path]], list[tuple[str, Path]]]:
-    """Split fat trees so a C:\\Users-shaped disk can fill the worker pool.
+    """拆开「一头独大」的目录树，让 C:\\Users 这种盘也能喂满线程池。
 
-    Top-level fan-out is useless when one child owns almost every directory.
-    Keep expanding the fattest remaining job (by immediate child count) until
-    there are enough tasks, ``job_cap`` is hit, or nothing left is worth
-    splitting. Depth is only a fuse, not a strategy.
+    顶层扇出没用：一个子目录可能独占几乎全部文件夹。按直接子目录数反复拆最胖的任务，
+    直到任务够多、碰到 job_cap，或剩下的都不值得再拆。深度只是保险丝，不是策略。
 
-    Returns ``(shallow_parents, leaf_jobs)``. Shallow parents are walked
-    without descending; leaves are stolen-walk subtrees.
+    返回 (shallow_parents, leaf_jobs)。浅层父目录只扫自身、不往下走；叶子才是可窃取的子树。
     """
     leaves: list[dict] = [
         {"label": name, "path": root / name, "depth": 0} for name in top_kept
@@ -363,7 +360,7 @@ def expand_scan_walk_jobs(
 
 
 def _catalog_item_on_disk(item: dict, root: Path) -> bool:
-    """True when the catalog row still has a source file under root."""
+    """目录行在 root 下是否还有源文件。ts_set 看分片是否还在。只读磁盘，不改目录。"""
     kind = str(item.get("kind") or "").lower()
     try:
         if kind == "ts_set":
@@ -389,7 +386,7 @@ def _is_benchmark_folder(folder: str) -> bool:
 
 
 def _folder_hit_by_targets(folder: str, targets: set[str]) -> bool:
-    """True if folder is a targeted dir or a descendant of one."""
+    """文件夹是目标目录本身，或落在某个目标目录下面。纯判断，不改状态。"""
     key = folder_key(folder)
     if key in targets:
         return True
@@ -405,7 +402,7 @@ def prune_missing_catalog_items(
     *,
     log_tag: str = "扫描",
 ) -> list[dict]:
-    """Drop catalog rows whose source files were deleted on disk."""
+    """丢掉源文件已从磁盘删除的目录行，并记一条剔除日志。返回留下的列表，不改磁盘文件。"""
     if not videos:
         return videos
     kept: list[dict] = []
@@ -455,6 +452,10 @@ def start_scan(
     """
     requested_at = time.perf_counter()
     root = root.expanduser()
+    # ``reuse_preloaded_cache`` is explicitly set by startup restoration.
+    # The later automatic reuse decision can also set it for a user-triggered
+    # soft scan, which must still invalidate the validation cooldown.
+    startup_cache_reuse = bool(reuse_preloaded_cache)
     if STATE["scanning"]:
         from vg.diagnostics import emit
 
@@ -502,13 +503,11 @@ def start_scan(
 
     from vg.diagnostics import emit
 
-    # Manual non-force scans of an already published root used to reload its
-    # SQLite catalog and rebuild that single-root index, immediately followed
-    # by on_scan_finished() rebuilding the unified index again. Reuse the
-    # in-memory published snapshot only when it already has rows for *this*
-    # root. Do NOT treat "STATE.root matches + unified STATE has other disks'
-    # videos" as coverage — that skipped first-time E:\ walks while C:/D:
-    # rows stayed in the merged list (log 239: videos=88 but E catalog=0).
+    # 对已发布的根做手动非强制扫描时，旧逻辑会重载 SQLite 并重建单盘索引，
+    # 紧接着 on_scan_finished() 又重建一次统一索引。只有内存快照里已经有
+    # *这一盘* 的行才复用。不能把「STATE.root 对得上、但统一列表里是别的盘」
+    # 当成已覆盖——那会跳过 E:\ 的首次遍历，而 C:/D: 仍留在合并列表里
+    # （日志 239：videos=88，但 E 盘目录是 0）。
     if not force and not reuse_preloaded_cache:
         root_key = str(root).rstrip("\\/").casefold()
         state_videos = STATE.get("videos") or []
@@ -582,21 +581,31 @@ def start_scan(
             STATE["root"] = root
             STATE["cache_dir"] = ensure_cache_dir(root)
             save_prefs(last_root=str(root))
-            # User-triggered scan (soft or force): drop validation cooldown so
-            # deleted files are not skipped for up to 5 minutes.
-            try:
-                from vg.catalog_db import clear_catalog_validation_time
+            # 用户触发的扫描（软扫或强制）清掉校验冷却，避免已删文件最多被跳过 5 分钟。
+            # 启动时复用已恢复的缓存不属于用户触发的扫描。清掉标记会让每次重启
+            # 都重新遍历盘符根，抵消目录快照和五分钟校验冷却带来的启动优化。
+            if force or not startup_cache_reuse:
+                try:
+                    from vg.catalog_db import clear_catalog_validation_time
 
-                clear_catalog_validation_time(ensure_cache_dir(root))
-            except Exception as exc:
-                from vg.diagnostics import emit as _emit
+                    clear_catalog_validation_time(ensure_cache_dir(root))
+                except Exception as exc:
+                    from vg.diagnostics import emit as _emit
 
-                _emit(
-                    "WARN",
-                    "catalog_validation_marker_clear_failed",
+                    _emit(
+                        "WARN",
+                        "catalog_validation_marker_clear_failed",
+                        force=True,
+                        root=root,
+                        error=str(exc),
+                    )
+            else:
+                emit(
+                    "INFO",
+                    "catalog_validation_marker_preserved",
                     force=True,
                     root=root,
-                    error=str(exc),
+                    reason="preloaded_startup_cache",
                 )
             if force:
                 STATE["scan_progress"] = f"正在增量扫描 {root} …"
@@ -611,9 +620,8 @@ def start_scan(
                 STATE["thumb_progress"] = ""
                 STATE["scanning"] = True
                 if reuse_preloaded_cache:
-                    # main.py already restored this root while publishing the
-                    # unified cached library.  Loading it again here caused a
-                    # second catalog/index rebuild on every multi-root start.
+                    # main.py 发布统一缓存片库时已经恢复过这一盘。
+                    # 这里再加载会让每次多根启动多做一遍目录/索引重建。
                     reuse_started = time.perf_counter()
                     root_key = str(root.resolve()).casefold()
                     preloaded_count = sum(
@@ -625,9 +633,7 @@ def start_scan(
                         == root_key.rstrip("\\/")
                     )
                     used_cache = True
-                    # Keep the cheap folder-count verification that normally
-                    # follows a cache load; only the duplicate catalog load
-                    # itself is skipped.
+                    # 仍做缓存加载后那种廉价的目录个数核对；跳过的只是重复的目录加载本身。
                     want_bg_verify = True
                     emit(
                         "PERF",
@@ -640,9 +646,8 @@ def start_scan(
                         elapsed_ms=(time.perf_counter() - reuse_started) * 1000.0,
                     )
                     STATE["scan_progress"] = f"已复用启动缓存，共 {preloaded_count} 个视频"
-                    # Soft rescan after enabling duration/audio probe must still
-                    # enqueue ffprobe. Previously this path returned without
-                    # touching metadata, so cards stayed duration-less.
+                    # 打开时长/音轨探测后再软扫，仍要排队 ffprobe。
+                    # 以前这条路径直接返回、不碰元数据，卡片就一直没有时长。
                     _start_metadata_after_scan(root)
                 else:
                     used_cache = load_or_scan(root, do_thumbs=do_thumbs, force=False, background=False)
@@ -968,7 +973,7 @@ def changed_folder_keys(stored: dict[str, int] | None, live: dict[str, int]) -> 
 
 
 def _lower_thread_priority() -> None:
-    """Background catalog checks should not compete with the UI thread."""
+    """后台目录核对降低本线程优先级，避免和界面线程抢 CPU。非 Windows 则调高 nice。"""
     if os.name != "nt":
         try:
             os.nice(10)
@@ -980,23 +985,22 @@ def _lower_thread_priority() -> None:
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetCurrentThread.restype = ctypes.c_void_p
-        # THREAD_PRIORITY_BELOW_NORMAL
+        # -1 即 THREAD_PRIORITY_BELOW_NORMAL：略低于普通，把核让给界面。
         kernel32.SetThreadPriority(kernel32.GetCurrentThread(), -1)
     except Exception:
         pass
 
 
 def _bg_count_then_maybe_scan(root: Path, do_thumbs: bool) -> None:
-    """Reopen: count files per folder; scan only folders whose counts changed.
+    """再次打开时按文件夹数文件，只扫描个数变了的目录。
 
-    The expensive disk count must not hold the global scan lock — otherwise a
-    soft click on another drive is rejected for ~10–30s and feels hung. Only
-    the optional incremental ``scan_videos`` path acquires the lock.
+    昂贵的磁盘计数不能占着全局扫描锁，否则点另一块盘会被拒绝大约 10–30 秒，像卡死。
+    只有后面可选的增量 scan_videos 才去拿锁。
     """
     from vg.diagnostics import emit, error, perf
 
-    # Drive roots (D:\, C:\) are huge walks — defer so first paint / L1 warm win.
-    # Temp/test library paths stay immediate.
+    # 盘符根（D:\、C:\）遍历很重，先让出时间给首屏和一级缓存预热。
+    # 临时目录和测试片库立刻开始。
     defer_s = 0.0
     try:
         parts = Path(root).resolve().parts
@@ -1046,10 +1050,9 @@ def _bg_count_then_maybe_scan(root: Path, do_thumbs: bool) -> None:
             return
         cache = ensure_cache_dir(root)
         STATE["cache_dir"] = cache
-        # A drive-root walk can take tens of seconds. Persist a short
-        # validation TTL so restarting or switching the same disk repeatedly
-        # does not immediately launch another full walk. Explicit force/rescan
-        # remains available because it does not schedule this verifier.
+        # 盘符根走一遍可能要几十秒。记下一段短的校验有效期，
+        # 避免反复重启或切到同一块盘时立刻再全盘走一遍。
+        # 显式强制/重扫不走这个核对器，所以仍然可用。
         validation_cooldown_s = 300.0
         try:
             from vg.catalog_db import read_catalog_validation_time
@@ -1071,9 +1074,8 @@ def _bg_count_then_maybe_scan(root: Path, do_thumbs: bool) -> None:
                 age_s=f"{age_s:.1f}",
                 cooldown_s=int(validation_cooldown_s),
             )
-            # The expensive disk walk is suppressed, but thumbnail filling
-            # is independent of folder validation and must still run. Reuse
-            # the persisted counts only as bookkeeping inputs.
+            # 昂贵的磁盘遍历被压住了，但补预览图和目录校验无关，仍要跑。
+            # 已保存的计数只当记账输入。
             if do_thumbs:
                 from vg.disk_libs import item_belongs_to_root
 
@@ -1114,8 +1116,8 @@ def _bg_count_then_maybe_scan(root: Path, do_thumbs: bool) -> None:
                 pass
             return
         if dir_snap.dirs or has_benchmark_rows:
-            # Cached directory mtimes already know which subtrees changed.
-            # Verify on this low-priority thread instead of counting every file.
+            # 目录 mtime 缓存已经知道哪些子树变了。
+            # 在这条低优先级线程上核对，而不是逐个文件计数。
             if not try_acquire_scan_lock(f"bg_snapshot_verify:{root}"):
                 outcome = "skipped_scan_lock_busy"
                 emit(
@@ -1189,9 +1191,8 @@ def _bg_count_then_maybe_scan(root: Path, do_thumbs: bool) -> None:
         _stored_n, stored = read_index_counts(cache)
         if stored is None:
             videos = _load_index_videos(cache, root)
-            # Empty catalog + live files on disk = first scan never ran
-            # (e.g. false cache-reuse). Writing counts alone would mark the
-            # disk "validated" and leave the library empty forever.
+            # 目录是空的、磁盘上却有文件，说明首次扫描没跑成（例如误复用了缓存）。
+            # 只写计数会把盘标成「已校验」，片库就永远是空的。
             if not videos and live_n > 0:
                 emit(
                     "WARN",
@@ -1278,9 +1279,9 @@ def _bg_count_then_maybe_scan(root: Path, do_thumbs: bool) -> None:
             changed = changed_folder_keys(stored, live)
             changed_count = len(changed)
             catalog_n = _catalog_row_count(cache)
-            # Poisoned empty catalog: folder counts were written without a
-            # real walk (log 239 counts_initialized rows=0). Counts match
-            # disk so changed=[] — still must scan when the catalog is empty.
+            # 空目录被写坏了：没真正遍历就写入了文件夹计数
+            # （日志 239：counts_initialized 且 rows=0）。计数和磁盘一致所以 changed 为空，
+            # 但目录仍是空的，还必须扫描。
             if not changed and catalog_n == 0 and live_n > 0:
                 emit(
                     "WARN",
@@ -1393,8 +1394,8 @@ def _bg_count_then_maybe_scan(root: Path, do_thumbs: bool) -> None:
                 file_count=live_n,
                 folder_counts=live,
             )
-        # Cache-stable reopen used to fill thumbs only. Kick duration/audio
-        # enrichment too so enabling probes + soft rescan actually works.
+        # 缓存稳定的再次打开以前只补预览图。这里也要启动时长/音轨补全，
+        # 否则打开探测后再软扫不会生效。
         if outcome in (
             "stable_no_changes",
             "counts_initialized",
@@ -1943,6 +1944,11 @@ def scan_videos(
     folder_counts: dict[str, int] | None = None,
     burst_thumbs: bool | None = None,
 ) -> None:
+    """遍历 root，增量或全量重建这一盘的目录，并写入缓存与 STATE。
+
+    会改扫描进度和 scan_live；单盘时还会重建 videos 与索引。
+    多盘时不整表覆盖其他盘。quiet 为真时少打界面进度，供后台核对调用。
+    """
     scan_started = time.perf_counter()
     from vg.diagnostics import call as diagnostic_call
 
@@ -1959,9 +1965,8 @@ def scan_videos(
     if not quiet:
         STATE["thumb_progress"] = ""
     ffmpeg = STATE["ffmpeg"]
-    # Always bind cache to *this* scan root. Reusing STATE["cache_dir"] from a
-    # previous disk on the same volume overwrites the other root's catalog
-    # (two D:\ folders hashed apart, but the second scan wrote into the first).
+    # 缓存必须绑到这次扫描的根。同卷上复用上一块盘的 STATE["cache_dir"]
+    # 会盖掉另一盘的目录（两个 D:\ 文件夹哈希不同，第二次扫描却写进了第一次的缓存）。
     cache = ensure_cache_dir(root)
     STATE["cache_dir"] = cache
     try:
@@ -2014,16 +2019,14 @@ def scan_videos(
             vid = (item.get("id") or "").strip()
             if vid:
                 old_by_id[vid] = item
-    # Also keep ts_set / m3u8 rows skipped by load_catalog_by_rel.
+    # 一并留下 load_catalog_by_rel 会跳过的 ts_set / m3u8 行。
     if incremental:
         try:
             from vg.catalog_db import catalog_exists, load_catalog_videos
 
             if catalog_exists(cache):
-                # Use the catalog repository's guarded connection instead of
-                # opening SQLite directly while another scan may be flushing
-                # the same cache.  Direct reads could observe a half-created
-                # schema and hide the error in a broad ``except``.
+                # 走目录仓库的受保护连接，不要在别的扫描可能正在刷同一缓存时直接开 SQLite。
+                # 直读可能看到建到一半的表结构，错误还会被宽泛的 except 吞掉。
                 for item in load_catalog_videos(cache, root):
                     if not isinstance(item, dict):
                         continue
@@ -2075,17 +2078,17 @@ def scan_videos(
                 scan_samples[reason].append(sample)
 
     def _publish_live(force_tree: bool = False) -> None:
-        """Push mid-scan catalog without wiping other disks from STATE."""
+        """扫描中途把已发现的片推进 STATE，且不擦掉其他盘。"""
         nonlocal last_progress_ts, last_tree_n, _cum_publish_ms, _cum_store_live_ms
         import time as _time
 
         _pub_t0 = _time.perf_counter()
         now = _time.time()
-        # Items are stamped as they are found; just expose the live list.
+        # 发现时已经打过标记；这里只把活列表暴露出去。
         STATE["scan_live"] = found
         STATE["scan_progress"] = f"已发现 {len(found)} 个视频…"
         STATE["lib_gen"] = int(STATE.get("lib_gen") or 0) + 1
-        # Sync disk_libs / tree infrequently — scan_live already covers API reads.
+        # disk_libs / 目录树不要每次都同步——读接口已经能看 scan_live。
         if force_tree or (len(found) - last_tree_n >= 400) or (now - last_progress_ts >= 3.0):
             _store_t0 = _time.perf_counter()
             try:
@@ -2093,9 +2096,8 @@ def scan_videos(
             except Exception as e:
                 log(f"[扫描] 实时入库失败: {e}")
             _cum_store_live_ms += (_time.perf_counter() - _store_t0) * 1000.0
-            # Keep STATE["videos"] in sync so videos_for_scope() returns the
-            # latest snapshot instead of a stale pre-scan list.  Merge with
-            # videos from other (non-scanning) roots to preserve multi-root data.
+            # 让 STATE["videos"] 跟上，videos_for_scope() 才不会拿到扫描前的旧列表。
+            # 与其他未在扫描的盘合并，保住多盘数据。
             try:
                 from vg.roots import _root_compare_key, get_mounted_roots
 
@@ -2212,7 +2214,7 @@ def scan_videos(
         if is_too_small_video(ext, st.st_size):
             count_scan("video_too_small", full, f"ext={ext} size={st.st_size}")
             return None
-        # Reject non-MPEG .ts (e.g. TypeScript) before ffmpeg ever sees them.
+        # 先拒绝非 MPEG 的 .ts（例如 TypeScript 源文件），别让 ffmpeg 去打开。
         if ext in SEGMENT_EXTS:
             try:
                 with full.open("rb") as stream:
@@ -2234,8 +2236,8 @@ def scan_videos(
             and float(old.get("mtime") or 0) == st.st_mtime
         )
         old_sig = str(old.get("file_sig") or "") if old else ""
-        # Content samples are deferred to the final duplicate stage.  The
-        # regular scan only uses size + mtime to reuse catalog rows.
+        # 内容采样推迟到最后的疑似重复阶段。
+        # 常规扫描只用大小 + mtime 决定能否复用旧目录行。
         signature_match = True
         current_sig = old_sig if metadata_match else ""
         if metadata_match and signature_match:
@@ -2271,8 +2273,7 @@ def scan_videos(
             elif not signature_match:
                 count_scan("video_fingerprint_changed", full)
             vid = video_id(rel)
-            # New or changed files get a signature only if the final
-            # duplicate stage proves that they share an exact size.
+            # 新文件或变更文件先不写签名；只有最后的重复阶段证明它们大小完全相同才补。
             file_sig = ""
             item = {
                 "id": vid,
@@ -2306,9 +2307,8 @@ def scan_videos(
 
     def note_found() -> None:
         n = len(found)
-        # Incremental: the UI already has the cached library. Publishing every
-        # 100 files rewrites disk_libs and dominates a no-op rescan. Progress
-        # text only; one publish happens after the walk.
+        # 增量时界面已经有缓存片库。每 100 个文件就发布会反复改写 disk_libs，
+        # 空扫也会被它拖死。这里只更新进度文字；走完再发布一次。
         if incremental:
             if n == 25 or n % 500 == 0:
                 STATE["scan_progress"] = f"已发现 {n} 个视频…"
@@ -2353,8 +2353,7 @@ def scan_videos(
             except OSError as err:
                 on_walk_error(err if isinstance(err, OSError) else OSError(err))
                 continue
-            # Recursively walk the changed folder so nested videos are rebuilt
-            # after we dropped all descendants from ``kept``.
+            # 递归走已变化的文件夹，把嵌套视频重建回来——后代已经从 kept 里丢掉了。
             for walk_dir, dirnames, filenames in os.walk(dirpath, onerror=on_walk_error):
                 count_scan("directories_scanned")
                 kept_dirs: list[str] = []
@@ -2737,7 +2736,7 @@ def scan_videos(
         if adopted:
             log(f"[增量] 合集/条目继承旧元数据 {adopted} 个")
 
-    # Safety net: drop rows whose files vanished (folder-key mismatches, etc.).
+    # 兜底：丢掉文件已经消失的行（目录键对不上等情况）。
     if not usn_hit:
         found = prune_missing_catalog_items(found, root, log_tag="扫描")
 
@@ -2829,7 +2828,7 @@ def scan_videos(
     log(f"[计时] 后处理: sort={_sort_ms:.1f}ms, stamp_lib_meta={_stamp_ms:.1f}ms, "
         f"store_live={_store_final_ms:.1f}ms, build_tree={_tree_ms:.1f}ms")
 
-    # Never replace the whole multi-disk STATE with one disk mid-flight.
+    # 扫描进行中绝不能用单盘结果换掉整个多盘 STATE。
     multi = False
     try:
         from vg.roots import get_mounted_roots
@@ -2842,7 +2841,7 @@ def scan_videos(
     if skip_republish:
         pass
     elif multi:
-        # Leave other disks intact; unified publish happens after save_index.
+        # 其他盘先不动；统一发布放在 save_index 之后。
         pass
     else:
         _rebuild_t0 = time.perf_counter()

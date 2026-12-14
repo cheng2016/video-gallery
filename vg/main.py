@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CLI entry: argparse and server bootstrap."""
+"""命令行入口：解析参数并拉起本地 Web 服务。"""
 from __future__ import annotations
 
 import subprocess
@@ -149,7 +149,11 @@ def choose_listen_port(
     locked: bool = False,
     attempts: int = PORT_TRIES,
 ) -> tuple[int | None, str]:
-    """Pick a listen port. mode: reuse | bind | occupied | none_free."""
+    """挑选监听端口，返回 (端口或 None, 模式)。不改全局状态。
+
+    模式是调用方分支用的固定标记：reuse 复用已在跑的本库；bind 绑定空闲端口；
+    occupied 锁定的端口被别的程序占着；none_free 连续端口都满了。
+    """
     preferred = int(preferred)
     if probe_own_gallery(preferred):
         return preferred, "reuse"
@@ -164,7 +168,7 @@ def choose_listen_port(
 
 
 def _open_when_ready(url: str, port: int, timeout: float = 8.0) -> None:
-    """Open the browser only after this app's /api/status answers on the port."""
+    """等本进程的 /api/status 有响应后再开浏览器。后台线程执行；超时只记日志。"""
 
     def _go() -> None:
         deadline = time.monotonic() + timeout
@@ -183,10 +187,8 @@ def _open_when_ready(url: str, port: int, timeout: float = 8.0) -> None:
 
 def main():
     bootlog.step("main_begin")
-    # Keep one compact, machine-readable timing record for every real startup.
-    # The individual PERF lines remain useful for drill-down, while this
-    # snapshot makes cross-run comparisons possible without reconstructing
-    # timings from second-resolution STEP timestamps.
+    # 每次真正启动都留一条紧凑、可机读的计时汇总。
+    # 单条 PERF 仍供下钻；有了汇总就不必从秒级 STEP 时间戳倒推各阶段。
     startup_main_started = time.perf_counter()
     startup_restore_ms = 0.0
     startup_scan_ms = 0.0
@@ -403,8 +405,7 @@ def main():
                 f"missing={len(startup_cache_missing_roots)} "
                 f"missing_roots={startup_cache_missing_roots!r} pid={os.getpid()}"
             )
-            # Publish all cached disks before the background scan starts. The
-            # first page therefore already contains the full restored library.
+            # 后台扫描开始前先发布各盘缓存，首屏就能看到完整恢复的片库。
             restore_started = time.perf_counter()
             restored_count = publish_unified_library(reason="startup_restore")
             startup_restore_ms = (time.perf_counter() - restore_started) * 1000.0
@@ -413,9 +414,8 @@ def main():
                 "restore_unified_library",
                 f"roots={len(valid)} videos={restored_count}",
             )
-            # ``publish_unified_library`` above already loaded the current
-            # root's catalog into STATE.  Tell start_scan to reuse that
-            # snapshot instead of loading/rebuilding the same catalog again.
+            # 上面的 publish_unified_library 已经把当前根的目录装进 STATE。
+            # 让 start_scan 复用这份快照，避免再加载、重建同一份目录。
             root_cache_preloaded = bool(loaded_roots.get(root_s)) and not args.rescan
             bootlog.step(
                 "start_scan_cache_mode",

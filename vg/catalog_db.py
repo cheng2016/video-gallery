@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Per-cache SQLite catalog: video list + probe fields, row-level UPSERT."""
+"""每个缓存目录一份 SQLite 片库：视频列表 + 探测字段，行级 UPSERT。"""
 from __future__ import annotations
 
 import json
@@ -23,24 +23,34 @@ from vg.schema import (
 from vg.util import _clear_path_attrs_windows, log
 
 CATALOG_DB_NAME = "catalog.sqlite"
-# Keep the folder-validation TTL marker outside ``catalog.sqlite``.  Updating
-# a SQLite meta row changes the DB file mtime; the tree cache now keys off
-# ``structure_mtime`` (membership writes only) so probe UPSERTs do not drop
-# a still-valid folder tree. The marker stays out of sqlite anyway.
+# 文件夹校验 TTL 标记放在 ``catalog.sqlite`` 外面。改 sqlite meta 会动 DB 文件
+# mtime；目录树缓存现在按 ``structure_mtime``（仅成员变更写入）键控，
+# 这样 probe UPSERT 不会把仍有效的目录树打掉。标记本身也不进 sqlite。
 CATALOG_VALIDATION_MARKER_NAME = "catalog_validation.marker"
 STRUCTURE_MTIME_META_KEY = "structure_mtime"
-# Search text now uses the same pinyin/actor-aware builder as the in-memory
-# query path.  Bump the DB schema so old rows are rebuilt once instead of
-# restoring the narrower legacy SQL search string as ``_q``.
+# 搜索文本与内存查询共用拼音/演员感知构建器。抬高 DB schema，让旧行重建一次，
+# 而不是把更窄的老 SQL 搜索串当 ``_q`` 恢复回来。
 CATALOG_DB_SCHEMA = 3
+
+
+def _like_contains_pattern(value: object) -> str:
+    """Build a SQLite LIKE pattern for a literal substring.
+
+    User search text can contain ``%``/``_``/``\\``.  Without escaping those
+    characters SQLite treats them as wildcards, making SQL-backed paging
+    return rows that the in-memory search path would reject.
+    """
+    text = str(value or "").casefold()
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 _db_locks_guard = threading.Lock()
 _db_locks: dict[str, threading.RLock] = {}
 _schema_ready: set[str] = set()
 _schema_ready_lock = threading.Lock()
-# (cache_key, category, search) -> (catalog_mtime, rows). Avoids re-reading
-# thousands of facet rows on every offset=0 /api/videos (bench WARN
-# api_videos_sql_facet_rows_load_slow at 0.5–4s under lock contention).
+# (cache_key, category, search) -> (catalog_mtime, rows)。
+# 避免每次 offset=0 的 /api/videos 都重读上千行筛选面
+# （压测曾出现 api_videos_sql_facet_rows_load_slow 在锁竞争下 0.5–4s）。
 _facet_rows_memo: dict[tuple[str, str, str], tuple[float, list[dict]]] = {}
 _facet_rows_memo_lock = threading.Lock()
 _FACET_ROWS_MEMO_MAX = 32
@@ -144,16 +154,14 @@ def _query_columns(item: dict, root_s: str = "") -> tuple:
     except (TypeError, ValueError):
         duration = 0.0
     name = str(item.get("name") or Path(item.get("filename") or "").stem or "")
-    # Keep the indexed SQL text byte-for-byte compatible with the Python
-    # search cache.  This lets cold-start catalog loads restore ``_q``
-    # without paying pinyin/actor extraction for every video again.
+    # 索引里的搜索文本必须和 Python 搜索缓存逐字节一致。
+    # 冷启动才能直接恢复 ``_q``，不用对每部再做一遍拼音/演员抽取。
     try:
         from vg.search import build_search_text
 
         search_text = build_search_text(item)
     except Exception:
-        # Catalog persistence must remain available even when an optional
-        # search dependency is unavailable; retain the legacy fallback.
+        # 可选的搜索依赖缺失时，片库仍要能落盘；退回旧的拼接串。
         search_parts = [
             name,
             str(item.get("filename") or ""),
@@ -194,12 +202,10 @@ def catalog_mtime(cache: Path | None) -> float:
 
 
 def catalog_structure_mtime(cache: Path | None) -> float:
-    """Membership epoch for the tree/facets disk-cache signature.
+    """目录树/筛选面磁盘缓存用的成员世代。
 
-    Full ``save_catalog`` (scan add/delete/replace) bumps this. Probe UPSERT
-    only rewrites JSON fields and must not change it — otherwise a warm
-    start while ffprobe is still running treats the folder tree as stale
-    and reclassifies thousands of rows.
+    全量 ``save_catalog``（扫描增删替换）才会推进它。探测 UPSERT 只改 JSON，
+    不能改这个值——否则 ffprobe 还在跑时热启动会把目录树当成过期，重新分类几千行。
     """
     if not catalog_exists(cache):
         return 0.0
@@ -559,7 +565,7 @@ def load_catalog_videos(
     *,
     restore_search_cache: bool = False,
 ) -> list[dict]:
-    """Load all video rows from one cache catalog."""
+    """读出一个缓存片库里的全部视频行。"""
     if not catalog_exists(cache):
         return []
     started = time.perf_counter()
@@ -614,11 +620,9 @@ def load_catalog_videos(
                 for row in rows:
                     item = _decode_row(row)
                     if item and item.get("id"):
-                        # ``_q`` is runtime-only, but the indexed search_text
-                        # column is already the canonical value used by SQL.
-                        # Restoring it avoids rebuilding pinyin/normalization
-                        # for every row on each cold start.  Taxonomy/genre
-                        # version changes still invalidate it in their helpers.
+                        # ``_q`` 只活在内存里，但索引列 search_text 已是 SQL 用的规范值。
+                        # 恢复它，冷启动就不用逐行重做拼音/规范化。
+                        # 分类/题材版本变化仍由各自的辅助函数作废这份缓存。
                         search_text = str(row["search_text"] or "")
                         if restore_search_cache and search_text:
                             item["_q"] = search_text
@@ -656,7 +660,7 @@ def load_catalog_by_rel(
     *,
     restore_search_cache: bool = False,
 ) -> dict[str, dict]:
-    """rel → row for incremental scan reuse (skip ts_set)."""
+    """rel → 行，供增量扫描复用（跳过 ts_set）。"""
     out: dict[str, dict] = {}
     for item in load_catalog_videos(cache, restore_search_cache=restore_search_cache):
         if item.get("kind") == "ts_set":
@@ -694,7 +698,7 @@ def query_catalog_page(
     offset: int = 0,
     limit: int = 60,
 ) -> tuple[list[dict], int]:
-    """SQL-filtered page for flat-list browsing; avoids full JSON decode."""
+    """用 SQL 筛一页平铺列表，避免把整库 JSON 都解码出来。"""
     if not catalog_exists(cache):
         return [], 0
     clauses: list[str] = []
@@ -702,12 +706,14 @@ def query_catalog_page(
     category_n = _norm_rel(category)
     folder_n = _norm_rel(folder)
     if category_n == "__root__":
+        # 哨兵：只要盘根下、没有一级分类目录的条目。
         clauses.append("category=''")
     elif category_n:
         clauses.append("category=?")
         params.append(category_n)
     if folder_n:
         if include_descendants:
+            # 本目录，或本目录之下。ESCAPE 防止路径里的 % _ 被当成通配。
             clauses.append("(folder=? OR folder LIKE ? ESCAPE '\\')")
             escaped = folder_n.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             params.extend((folder_n, escaped + "/%"))
@@ -721,8 +727,8 @@ def query_catalog_page(
         clauses.append("ext=?")
         params.append(ext_n)
     if search:
-        clauses.append("search_text LIKE ?")
-        params.append("%" + search.casefold() + "%")
+        clauses.append("search_text LIKE ? ESCAPE '\\'")
+        params.append(_like_contains_pattern(search))
     for column, value in (
         ("genres_text", genre),
         ("themes_text", theme),
@@ -798,7 +804,10 @@ def query_catalogs_page(
     caches: list[Path],
     **kwargs,
 ) -> tuple[list[dict], int]:
-    """Merge bounded SQL pages from multiple per-disk catalogs."""
+    """把多盘各自的有界 SQL 页合并成一页。
+
+    每盘只取 offset+limit 条前缀再归并；并列键的次序必须和 SQLite 一致，否则会错页。
+    """
     offset = max(0, int(kwargs.pop("offset", 0) or 0))
     limit = max(1, min(int(kwargs.pop("limit", 60) or 60), 200))
     sort = str(kwargs.get("sort") or "mtime_desc")
@@ -821,7 +830,7 @@ def query_catalogs_page(
             f"ms={(time.perf_counter() - cache_started) * 1000.0:.1f}"
         )
 
-    # The per-disk prefix is only sufficient if ties use the same order as SQLite.
+    # 每盘只取了前缀。并列键的次序必须和 SQLite 一致，跨盘归并才不会错页。
     if sort == "name":
         key = lambda item: (
             str(item.get("name") or Path(item.get("filename") or "").stem).translate(_SQL_NOCASE_TRANSLATION),
@@ -945,8 +954,8 @@ def load_catalog_facet_rows(
         clauses.append("category=?")
         params.append(category_n)
     if search_n:
-        clauses.append("search_text LIKE ?")
-        params.append("%" + search_n.casefold() + "%")
+        clauses.append("search_text LIKE ? ESCAPE '\\'")
+        params.append(_like_contains_pattern(search_n))
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     from vg.diagnostics import timed_lock
     from vg.state import scan_lock_status
@@ -1238,7 +1247,7 @@ def save_catalog(
     file_count: int | None = None,
     folder_counts: dict[str, int] | None = None,
 ) -> bool:
-    """Replace the whole catalog for one cache (scan completion)."""
+    """整库替换一个缓存目录的片库（扫描结束时用），并推进 structure_mtime。"""
     started = time.perf_counter()
     try:
         root_s = str(Path(root).expanduser().resolve())
@@ -1248,6 +1257,7 @@ def save_catalog(
     with _db_guard(cache, "catalog_save"):
         try:
             conn = _connect(cache)
+            db_started = None
             try:
                 preserved_count = _meta_get(conn, "file_count")
                 preserved_folders = _meta_get(conn, "folder_counts")
@@ -1282,7 +1292,12 @@ def save_catalog(
 
                 now = time.time()
                 conn.execute("BEGIN IMMEDIATE")
-                # Preserve media results committed after the scan's initial snapshot.
+                # Record the point at which SQLite granted the write
+                # transaction. Measuring before BEGIN includes lock wait and
+                # makes a serialized write look like an overlap.
+                db_started = time.monotonic()
+                # 扫描开拍之后才提交的探测/封面结果要留下来。
+                # 全量替换会先 DELETE 再 INSERT；签名仍相同的旧行，把这些字段抄回新行。
                 previous: dict[str, dict] = {}
                 for row in conn.execute("SELECT id, data FROM videos").fetchall():
                     old = _decode_row(row)
@@ -1356,6 +1371,7 @@ def save_catalog(
                     cache=cache,
                     rows=len(videos),
                     elapsed_ms=elapsed_ms,
+                    started_at=db_started,
                 )
                 return True
             except Exception:
@@ -1384,6 +1400,7 @@ def patch_catalog_video_fields(
     if not items:
         return []
     started = time.perf_counter()
+    db_started = None
     with _db_guard(cache, "catalog_patch_fields"):
         try:
             if any(field not in (*PROBE_RESULT_FIELDS, *THUMB_RESULT_FIELDS) for field in fields):
@@ -1400,6 +1417,7 @@ def patch_catalog_video_fields(
                 changed = 0
                 now = time.time()
                 conn.execute("BEGIN IMMEDIATE")
+                db_started = time.monotonic()
                 stored_root = _meta_get(conn, "root")
                 if stored_root and media_item_signature({"root": stored_root})[0] != media_item_signature({"root": root_s})[0]:
                     conn.execute("ROLLBACK")
@@ -1494,6 +1512,7 @@ def patch_catalog_video_fields(
             cache=cache,
             rows=changed,
             elapsed_ms=elapsed_ms,
+            started_at=db_started,
         )
     except Exception:
         pass
@@ -1507,10 +1526,15 @@ def upsert_catalog_videos(
     *,
     allow_insert: bool = False,
 ) -> int:
-    """UPSERT rows without rewriting the whole catalog. Returns changed count."""
+    """按行 UPSERT，不重写整库。返回实际改动的行数。
+
+    ``allow_insert=False`` 时只更新已有 id 或 rel，避免迟到的探测任务把已删除条目插回来。
+    不推进 ``structure_mtime``：成员没变，目录树缓存仍然有效。
+    """
     if not items:
         return 0
     started = time.perf_counter()
+    db_started = None
     try:
         root_s = str(Path(root).expanduser().resolve())
     except OSError:
@@ -1523,7 +1547,10 @@ def upsert_catalog_videos(
                 now = time.time()
                 changed = 0
                 conn.execute("BEGIN IMMEDIATE")
+                db_started = time.monotonic()
                 if not _meta_get(conn, STRUCTURE_MTIME_META_KEY):
+                    # 旧库没有成员世代：用当前文件 mtime 补上。
+                    # 之后的 probe UPSERT 只改 JSON，不能把目录树签名打失效。
                     file_mt = catalog_mtime(cache)
                     if file_mt > 0.0:
                         _meta_set(
@@ -1620,6 +1647,7 @@ def upsert_catalog_videos(
                     cache=cache,
                     rows=changed,
                     elapsed_ms=elapsed_ms,
+                    started_at=db_started,
                 )
                 return changed
             except Exception:

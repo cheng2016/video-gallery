@@ -65,9 +65,45 @@ class DiagnosticsTests(unittest.TestCase):
             diagnostics.error("disk_read_failed", OSError("boom"), path="E:/Movies")
         text = output.getvalue()
         self.assertIn("[ERROR] disk_read_failed", text)
+        self.assertIn("读盘失败", text)  # 英文事件名旁插中文释义
         self.assertIn("E:/Movies", text)
         write.assert_called_once()
         self.assertTrue(write.call_args.kwargs["urgent"])
+
+    def test_known_events_and_steps_get_chinese_gloss(self) -> None:
+        """关键日志保持英文事件名，同时带中文释义便于扫一眼。"""
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), mock.patch("vg.bootlog.write"):
+            diagnostics.emit("PERF", "startup_summary", force=True, ms=1)
+            diagnostics.emit(
+                "INFO",
+                "client_action",
+                force=True,
+                action="thumb_ready",
+                video_id="abc",
+            )
+        text = output.getvalue()
+        self.assertIn("[PERF] startup_summary 启动汇总", text)
+        # client_action 要译具体动作，不能只写「前端动作」
+        self.assertIn("[INFO] client_action 预览图已就绪 action=thumb_ready", text)
+        self.assertNotIn("前端动作", text)
+        self.assertEqual(
+            diagnostics.CLIENT_ACTION_ZH["play_progress_saved"],
+            "播放进度已保存",
+        )
+        self.assertEqual(
+            diagnostics.CLIENT_ACTION_ZH["play_progress_skipped"],
+            "播放进度未保存",
+        )
+        self.assertEqual(
+            diagnostics.CLIENT_ACTION_ZH["history_loaded"],
+            "打开播放历史",
+        )
+        self.assertEqual(diagnostics.zh_for_step("ready"), "服务就绪")
+        lines: list[str] = []
+        with mock.patch.object(bootlog, "write", side_effect=lambda msg, urgent=False: lines.append(msg)):
+            bootlog.step("ready", "http://127.0.0.1:12345")
+        self.assertEqual(lines, ["STEP ready 服务就绪: http://127.0.0.1:12345"])
 
     def test_success_detail_is_call_trace_not_loop_info(self) -> None:
         output = io.StringIO()

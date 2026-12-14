@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Thumbnail identity, cache-dir listing, and cross-disk reuse."""
+"""预览图身份、缓存目录列举，以及跨盘复用同一张 .vgt。"""
 from __future__ import annotations
 
 import os
@@ -31,7 +31,7 @@ def item_folder_key(item: dict) -> str:
 
 
 def thumb_content_keys(video: dict) -> list[str]:
-    """Stable keys so the same file on another disk can reuse a .vgt."""
+    """稳定内容键：同一文件换盘时也能命中已有 .vgt。"""
     keys: list[str] = []
     sig = str(video.get("file_sig") or "").strip()
     if sig:
@@ -50,7 +50,7 @@ def thumb_content_keys(video: dict) -> list[str]:
 
 
 def link_or_copy_thumb(src: Path, dest: Path) -> bool:
-    """Hardlink when possible (same volume under preview_cache); else copy."""
+    """能硬链接就硬链接（preview_cache 同卷零拷贝）；跨卷再复制。"""
     try:
         if not src.is_file() or src.stat().st_size <= 24:
             return False
@@ -104,7 +104,7 @@ def _iter_memory_videos() -> list[dict]:
 
 
 def _iter_preview_cache_index_videos() -> list[tuple[dict, Path]]:
-    """Yield (video, cache_dir) from all known SQLite catalogs."""
+    """从已知 SQLite 片库收集 (video, cache_dir)。"""
     from vg.catalog_db import iter_catalog_cache_dirs, load_catalog_videos
 
     started = time.perf_counter()
@@ -159,7 +159,7 @@ def _cache_for_item(item: dict) -> Path | None:
 
 
 def build_thumb_source_index(wanted_keys: set[str] | None = None) -> dict[str, Path]:
-    """Map content identity -> existing .vgt path, optionally only wanted keys."""
+    """内容键 → 已有 .vgt。传入 wanted_keys 时只登记这些键。"""
     started = time.perf_counter()
     cpu_started = time.thread_time()
     index: dict[str, Path] = {}
@@ -176,7 +176,7 @@ def build_thumb_source_index(wanted_keys: set[str] | None = None) -> dict[str, P
     file_check_ms = 0.0
     key_build_ms = 0.0
     caches: set[str] = set()
-    # Scope the memo to this build; a later build must recheck changed files.
+    # 这次构建内的 stat 备忘。下次构建必须重查：文件可能已经变了。
     path_stats: dict[Path, os.stat_result | None] = {}
 
     def register(video: dict, cache: Path | None = None) -> None:
@@ -218,7 +218,7 @@ def build_thumb_source_index(wanted_keys: set[str] | None = None) -> dict[str, P
                 try:
                     source_stat = path.stat()
                 except (FileNotFoundError, NotADirectoryError):
-                    # These were ordinary misses in Path.is_file(), not failures.
+                    # 普通未命中（以前 Path.is_file() 的常态），不是失败。
                     source_stat = None
                 except OSError as exc:
                     source_stat = None
@@ -301,7 +301,7 @@ def build_thumb_source_index(wanted_keys: set[str] | None = None) -> dict[str, P
 
 
 def reuse_existing_thumb(item: dict, cache: Path, sources: dict[str, Path] | None = None) -> bool:
-    """Copy/hardlink a matching .vgt from any cache. Does not run ffmpeg or JPEG LRU."""
+    """从任意缓存硬链接或复制匹配的 .vgt。不跑 ffmpeg，也不动 JPEG LRU。"""
     vid = (item.get("id") or "").strip()
     if not vid:
         return False
@@ -342,7 +342,7 @@ def reuse_existing_thumb(item: dict, cache: Path, sources: dict[str, Path] | Non
 
 
 def thumbnail_failure_is_current(item: dict) -> bool:
-    """Whether a persisted thumbnail failure still matches this source file."""
+    """落盘的截帧失败是否仍对应当前源文件（大小和 mtime）。"""
     if not item.get("thumb_failed"):
         return False
     try:
@@ -355,14 +355,14 @@ def thumbnail_failure_is_current(item: dict) -> bool:
         current_mtime = float(item.get("mtime") or 0)
     except (TypeError, ValueError):
         saved_mtime = current_mtime = 0.0
-    # Legacy markers without source metadata remain conservative skips.
+    # 旧标记没有源文件大小/mtime，保守地继续跳过，避免反复撞同一失败。
     if not item.get("thumb_failed_size") and not item.get("thumb_failed_mtime"):
         return True
     return saved_size == current_size and abs(saved_mtime - current_mtime) < 1.0
 
 
 def mark_thumbnail_failure(item: dict, *, reason: str = "generation_failed") -> None:
-    """Persist a source-specific negative thumbnail result on the item."""
+    """把这次失败记在条目上，并绑上当时的源文件大小和 mtime。"""
     item["thumb_failed"] = True
     item["thumb_failed_reason"] = str(reason or "generation_failed")[:120]
     item["thumb_failed_at"] = time.time()
@@ -376,7 +376,7 @@ def mark_thumbnail_failure(item: dict, *, reason: str = "generation_failed") -> 
 
 
 def clear_thumbnail_failure(item: dict) -> bool:
-    """Clear a negative marker after success or an explicit user retry."""
+    """截帧成功或用户明确重试后，清掉失败标记。"""
     changed = False
     for key in (
         "thumb_failed",
@@ -392,7 +392,7 @@ def clear_thumbnail_failure(item: dict) -> bool:
 
 
 def missing_thumb_items(videos: list[dict], cache: Path | None) -> list[dict]:
-    """Videos whose cache dir has no .vgt. Does not walk the video disk."""
+    """缓存目录里还没有 .vgt 的视频。只看缓存目录，不扫视频盘。"""
     have = list_thumb_ids(cache)
     missing: list[dict] = []
     skipped_failed = 0
@@ -424,7 +424,7 @@ def missing_thumb_items(videos: list[dict], cache: Path | None) -> list[dict]:
 
 
 def adopt_thumbs_from_caches(missing: list[dict], cache: Path) -> tuple[list[dict], int]:
-    """Reuse cross-disk thumbs. Returns (still_missing, reused_count)."""
+    """跨盘复用已有预览图。返回 (仍缺的列表, 复用数量)。"""
     if not missing:
         return [], 0
     started = time.perf_counter()

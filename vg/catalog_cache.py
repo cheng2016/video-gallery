@@ -1,40 +1,32 @@
 # -*- coding: utf-8 -*-
-"""Unified facets + folder-tree disk cache.
+"""统一筛选面 + 目录树的磁盘缓存。
 
-The on-disk format avoids a cold ``tree_build`` step on every restart when
-the catalog has not changed.  Previously ``STATE["facets"]`` and every
-``tree_for_scope(lib)`` were recomputed on every restart; observed cost for
-a 2785-video / 4-disk multi-root catalog was ``tree_build=199.8ms`` of which
-``tree_ms=173ms`` was the folder tree and the rest was facets counting.
-With this cache loaded, that cost drops to a few ms of json.load.
+片库没变时，用磁盘格式避免每次重启都冷跑 ``tree_build``。
+以前每次重启都重算 ``STATE["facets"]`` 和每个 ``tree_for_scope(lib)``；
+2785 片 / 4 盘实测 ``tree_build=199.8ms``（其中树 ``tree_ms=173ms``，其余是筛选面计数）。
+命中本缓存后，成本降到几次 ``json.load`` 的毫秒级。
 
-Unified files are written below the stable application cache directory
-(``preview_cache/unified/``), not below the currently selected disk's catalog
-directory::
+统一文件写在稳定的应用缓存目录（``preview_cache/unified/``），
+而不是当前选中盘的片库目录下：
 
-    facets_cache.json        for the unified ``STATE["facets"]``
-    tree_cache_<lib>.json    for one scope (lib="" -> `tree_cache_all.json`)
+    facets_cache.json        统一 ``STATE["facets"]``
+    tree_cache_<lib>.json    某一作用域（lib="" → ``tree_cache_all.json``）
 
-All writes are atomic (write to ``.tmp`` then rename) so a killed process
-cannot leave a half-written JSON that would fail validation on the next run.
+写入都是原子的（先写 ``.tmp`` 再 rename），进程被杀也不会留下半截 JSON
+害下次校验失败。
 
-Validation signature (all values must match, otherwise the cache is dropped
-and recomputed):
+校验签名（任一不符就丢弃缓存并重算）：
 
-* ``schema``             : int, bumped when this file's JSON layout changes
-* ``count``              : len(videos) in the scope
-* ``genres_ver``         : vg.genres.GENRES_VERSION
-* ``taxonomy_ver``       : vg.taxonomy.TAXONOMY_VERSION
-* ``catalogs``           : mapping of ``{root_str: structure_mtime}`` for
-                           every mounted root that already has a catalog.
-                           This is the membership epoch from sqlite meta,
-                           not the DB file mtime. Probe UPSERTs change the
-                           file mtime but must not drop the folder tree. A
-                           mount with no catalog is omitted (an empty
-                           ``D:\\`` must not show up as the key ``D:``).
+* ``schema``       : int，本文件 JSON 布局变更时递增
+* ``count``        : 作用域内 videos 条数
+* ``genres_ver``   : vg.genres.GENRES_VERSION
+* ``taxonomy_ver`` : vg.taxonomy.TAXONOMY_VERSION
+* ``catalogs``     : 各已有片库挂载的 ``{root_str: structure_mtime}``。
+                     用的是 sqlite meta 里的成员世代，不是 DB 文件 mtime——
+                     probe UPSERT 会改文件 mtime，但不能因此丢掉仍有效的目录树。
+                     没有片库的挂载会省略（空 ``D:\\`` 不能冒充键 ``D:``）。
 
-Every cache read/write/invalidate emits a structured PERF line so regressions
-due to the cache layer are visible in startup logs without needing a debugger.
+每次读/写/失效都会打结构化 PERF 行，缓存层回退可在启动日志里直接看见。
 """
 from __future__ import annotations
 
@@ -50,21 +42,17 @@ from vg.config import VGDATA_DIR
 from vg.genres import GENRES_VERSION
 from vg.taxonomy import TAXONOMY_VERSION
 
-# Bump this when the JSON envelope or the facets/tree payload schemas change
-# in an incompatible way (e.g. a required field is renamed).  Caches written
-# under an older schema will be ignored and overwritten on the next warm
-# write.
+# JSON 外壳或筛选面/目录树载荷不兼容时递增（例如必填字段改名）。
+# 旧 schema 的缓存会被忽略，下次预热写入时覆盖。
 _CACHE_SCHEMA = 1
 
 _FACETS_FILENAME = "facets_cache.json"
 _TREE_FILENAME_PREFIX = "tree_cache_"
 _UNIFIED_CACHE_DIRNAME = "unified"
 
-# Thread-local + per-path locks are unnecessary because writes only happen
-# from single-threaded STATE-mutating code (apply_catalog_to_state /
-# publish_unified_library / catalog_save), and reads happen from web threads
-# after STATE["videos"] has been published.  Still, add a coarse lock to
-# prevent two concurrent first-writes from racing.
+# 写只发生在单线程改 STATE 的路径（apply_catalog_to_state /
+# publish_unified_library / catalog_save），读发生在 STATE["videos"]
+# 发布之后的 web 线程。仍加一把粗锁，避免两次并发的首次写入互相踩。
 import threading
 
 _facets_write_lock = threading.Lock()
@@ -86,12 +74,11 @@ def _tree_lock(lib_key: str) -> threading.Lock:
 # ---------------------------------------------------------------------------
 
 def _signature_root_key(root: str | Path | None) -> str:
-    """Stable catalog key.
+    """稳定的片库键。
 
-    ``str(path).rstrip("\\\\/")`` turns the drive root ``D:\\`` into ``D:``,
-    which is a different dict key from ``D:\\`` and from every real library
-    under that drive. Keep a trailing slash only for bare drive roots so
-    ``D:`` and ``D:\\`` compare as one mount.
+    ``str(path).rstrip("\\\\/")`` 会把盘符根 ``D:\\`` 收成 ``D:``，
+    和 ``D:\\`` 以及该盘下真正的片库不是同一个字典键。只对裸盘符保留
+    结尾斜杠，让 ``D:`` 和 ``D:\\`` 算同一次挂载。
     """
     s = str(root or "").strip().replace("/", "\\")
     if not s:
@@ -107,12 +94,11 @@ def _signature_root_key(root: str | Path | None) -> str:
 def _collect_catalog_signatures(
     roots: Iterable[str | Path],
 ) -> dict[str, float]:
-    """Return ``{root_str: catalog_mtime}`` for mounted roots that have a catalog.
+    """返回已有片库的挂载 ``{root_str: catalog_mtime}``。
 
-    A mount with no ``catalog.sqlite`` (mtime 0) does not change the folder
-    tree. Recording it used to make the key set flap: ``D:\\`` was stored as
-    ``D:`` whenever that empty drive root sat in ``mounted_roots``, and the
-    next startup without it missed with ``catalog_roots_diverge``.
+    没有 ``catalog.sqlite``（mtime 0）的挂载不改变目录树。以前记进去会让键集合
+    来回跳：空盘符根在 ``mounted_roots`` 里时，``D:\\`` 被存成 ``D:``，
+    下次启动没有它就以 ``catalog_roots_diverge`` 未命中。
     """
     from vg.catalog_db import catalog_structure_mtime
     from vg.cache import ensure_cache_dir
@@ -134,7 +120,7 @@ def _collect_catalog_signatures(
 
 
 def _catalogs_for_compare(cats: dict | None) -> dict[str, float]:
-    """Drop empty catalogs and fold ``D:`` / ``D:\\`` onto one key."""
+    """丢掉空片库，并把 ``D:`` / ``D:\\`` 折成同一个键。"""
     out: dict[str, float] = {}
     for key, mtime in (cats or {}).items():
         canon = _signature_root_key(key)
@@ -151,11 +137,10 @@ def _catalogs_for_compare(cats: dict | None) -> dict[str, float]:
 
 
 def _mounted_roots_for_signature() -> list[str]:
-    """Roots used to scope the catalog signature.
+    """参与片库签名的根列表。
 
-    Always the deduped mount list from ``get_mounted_roots``. Raw
-    ``STATE["mounted_roots"]`` can contain both a library path and a bare
-    ``D:\\`` that rstrip turned into a second key.
+    始终用 ``get_mounted_roots`` 去重后的挂载。原始 ``STATE["mounted_roots"]``
+    里可能同时有片库路径和裸 ``D:\\``，rstrip 会把它变成第二个键。
     """
     try:
         from vg.roots import get_mounted_roots
@@ -176,7 +161,7 @@ def _current_signature(videos_count: int) -> dict[str, Any]:
 
 
 def _signatures_equal(a: dict, b: dict) -> tuple[bool, str]:
-    """Compare two signatures; return (equal, mismatch_reason)."""
+    """比较两份签名；返回 (是否相等, 不一致原因)。不符就应丢弃缓存重算。"""
     for field in ("schema", "count", "genres_ver", "taxonomy_ver"):
         if a.get(field) != b.get(field):
             return False, f"field={field} want={a.get(field)} got={b.get(field)}"
@@ -196,12 +181,11 @@ def _signatures_equal(a: dict, b: dict) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 def _primary_cache_dir() -> Path | None:
-    """Return the stable cache directory for the unified library.
+    """统一片库用的稳定缓存目录。
 
-    ``tree_cache_all.json`` and facets describe all mounted roots, so their
-    ownership must not follow ``STATE["cache_dir"]`` when the primary disk
-    changes from D: to C:. Per-disk catalog and thumbnail caches remain in
-    their existing ``preview_cache/<root_hash>/`` directories.
+    ``tree_cache_all.json`` 和筛选面描述所有已挂载根，不能跟着
+    ``STATE["cache_dir"]`` 从 D: 换到 C:。各盘自己的片库和预览图
+    仍在原来的 ``preview_cache/<root_hash>/``。
     """
     try:
         path = VGDATA_DIR / _UNIFIED_CACHE_DIRNAME
@@ -212,7 +196,7 @@ def _primary_cache_dir() -> Path | None:
 
 
 def _atomic_write_json(path: Path, data: Any) -> int:
-    """Atomically write ``data`` as JSON; return the final file size in bytes."""
+    """把 ``data`` 原子写成 JSON，返回最终字节数。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_s = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
@@ -232,7 +216,7 @@ def _atomic_write_json(path: Path, data: Any) -> int:
 
 
 def _safe_read_json(path: Path) -> Any:
-    """Read a JSON file, returning ``None`` on any corruption/decode error."""
+    """读 JSON。损坏或解码失败时删掉坏文件并返回 ``None``。"""
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -260,11 +244,10 @@ def _facets_cache_path(cache_dir: Path) -> Path:
 def load_facets_disk_cache(
     expected_videos_count: int,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Try to load ``STATE["facets"]`` from disk.
+    """尝试从磁盘读回 ``STATE["facets"]``。
 
-    Returns ``(facets_dict or None, stats_for_logging)``.  ``stats_for_logging``
-    always contains ``event`` and enough fields to explain why the load
-    hit or missed, regardless of success.
+    返回 ``(facets 或 None, 日志字段)``。日志里始终有 ``event``，以及命中或未命中的原因。
+    签名不符、缺字段或文件损坏都会删掉缓存，相当于失效。
     """
     t0 = time.perf_counter()
     stats: dict[str, Any] = {
@@ -327,11 +310,10 @@ def save_facets_disk_cache(
     *,
     only_if_missing: bool = False,
 ) -> dict[str, Any]:
-    """Write ``facets`` alongside its validation signature.
+    """把筛选面和校验签名一起写入。
 
-    ``only_if_missing=True`` skips the write if a valid cache file already
-    exists (used during ``_build_tree_payload`` after a read-miss to warm the
-    cache without rewriting on every tree request).
+    ``only_if_missing=True``：已有一份仍有效的文件就跳过。读未命中后预热用，
+    避免每次请求目录树都重写。
     """
     t0 = time.perf_counter()
     stats: dict[str, Any] = {
@@ -388,12 +370,10 @@ def _lib_filename_suffix(lib: str) -> str:
     lib = (lib or "").strip().rstrip("\\/")
     if not lib:
         return "all"
-    # Windows path libs (``F:\``) are case-insensitive; normalise before
-    # hashing.  Keep the hex short: 12 hex chars = 48 bits, enough to avoid
-    # collisions on a handful of roots per machine.
+    # Windows 路径（``F:\``）大小写不敏感，哈希前先规范化。
+    # 十六进制只留 12 位（48 bit），一台机器上几个根不会撞。
     digest = hashlib.sha1(lib.casefold().encode("utf-8")).hexdigest()[:12]
-    # Prefix with a short displayable fragment so humans can tell files apart
-    # without looking at the hash alone.
+    # 文件名前面留一小段可读前缀，不用只盯着哈希才能认出是哪一盘。
     safe_chars = [c for c in lib if c.isalnum() or c in ("-", "_")]
     prefix = "".join(safe_chars)[:16] or "lib"
     return f"{prefix}-{digest}"
@@ -407,7 +387,7 @@ def load_tree_disk_cache(
     lib: str,
     expected_videos_count: int,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Load a pre-computed folder ``tree`` for scope ``lib``."""
+    """读取作用域 ``lib`` 上预先算好的文件夹树。签名不符则删除缓存。"""
     t0 = time.perf_counter()
     stats: dict[str, Any] = {
         "event": "tree_disk_cache_load",
@@ -455,10 +435,9 @@ def load_tree_disk_cache(
         except OSError:
             pass
         return None, stats
-    # A tree's top-level ``count`` must match the scoped videos count exactly.
-    # If the cache was generated with a different view (e.g. before a rescan
-    # added videos to a specific lib) the counts would diverge even though
-    # the whole-library signature matches (because signature count == total).
+    # 树顶层 ``count`` 必须正好等于该作用域的视频数。
+    # 缓存若来自另一次视图（例如重扫前某个 lib 还没这些片），计数会分叉，
+    # 即便整库签名仍对得上（签名里的 count 是全库总数）。
     tree_count = int(tree.get("count") or -1)
     if expected_videos_count and tree_count != int(expected_videos_count):
         stats["miss_reason"] = f"tree_count_mismatch want={expected_videos_count} got={tree_count}"
@@ -484,7 +463,7 @@ def save_tree_disk_cache(
     *,
     only_if_missing: bool = False,
 ) -> dict[str, Any]:
-    """Persist ``tree`` with the same catalog signature used for facets."""
+    """用与筛选面相同的片库签名落盘这棵目录树。``only_if_missing`` 时有效文件不重写。"""
     t0 = time.perf_counter()
     stats: dict[str, Any] = {
         "event": "tree_disk_cache_save",

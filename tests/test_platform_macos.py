@@ -65,12 +65,15 @@ class MacDriveTests(unittest.TestCase):
                 return iter([Path("/Volumes/Media")])
             return iter(())
 
+        drives._DRIVES_CACHE = None
+        drives._DRIVES_CACHE_AT = 0.0
+        drives._DRIVES_REFRESHING = False
         with patch.object(drives.sys, "platform", "darwin"), \
              patch.object(drives.Path, "home", return_value=Path("/Users/demo")), \
              patch.object(drives.Path, "is_dir", fake_is_dir), \
              patch.object(drives.Path, "iterdir", fake_iterdir), \
              patch.object(drives, "_mounted_entry", side_effect=fake_entry):
-            rows = drives.list_drives_info()
+            rows = drives.list_drives_info(force=True)
 
         self.assertEqual(len(rows), 3)
         self.assertIn("/Users/demo/Movies", seen)

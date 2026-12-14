@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Flask application and HTTP routes."""
+"""Flask 应用与 HTTP 路由（页面、列表、预览图、点播等）。"""
 from __future__ import annotations
 
 import hashlib
@@ -161,26 +161,23 @@ _video_response_cache_bytes = 0
 _tree_payload_cache: OrderedDict[tuple, dict] = OrderedDict()
 _tree_payload_cache_lock = threading.RLock()
 _TREE_PAYLOAD_CACHE_MAX = 16
-# Keep the stable-state browser cache long enough to cover rapid tag
-# switching, while remaining short enough that an external catalog change is
-# not hidden for long.  Scanning/updating and generation mismatches remain
-# no-store regardless of this value.
+# 稳定态的浏览器缓存要盖住快速切标签，又不能久到把外部片库变更藏太久。
+# 扫描中、更新中、或世代对不上，一律 no-store，不受这个秒数影响。
 _API_BROWSER_CACHE_MAX_AGE = 6
 
 
 def _set_request_cache_layer(layer: str, **fields) -> None:
-    """Record the server-side cache layer selected for the current request.
+    """记下本请求选中的服务端缓存层。
 
-    The browser may satisfy an image request without contacting Flask at all;
-    that case cannot be observed here.  For requests that do reach the app,
-    this marker lets the after-request logger and ``X-VG-Cache-Layer`` header
-    identify the exact server-side path (memory, disk, or rebuild/query).
+    浏览器若直接用了自己的图片缓存，请求根本到不了 Flask，这里看不到。
+    到达应用的请求靠这个标记，让 after-request 日志和 ``X-VG-Cache-Layer``
+    写出具体路径（内存、磁盘，或重建/查询）。
     """
     try:
         g._vg_cache_layer = str(layer or "unknown")
         g._vg_cache_fields = dict(fields)
     except (AttributeError, RuntimeError):
-        # Called from a test/helper without an active Flask request.
+        # 测试或辅助函数里没有活动的 Flask 请求。
         return
 
 # Duplicate badges are derived runtime fields and are intentionally removed
@@ -279,7 +276,7 @@ def _log_unhandled_exception(exc):
 
 
 def _stable_request_args() -> tuple:
-    """Query args that identify a page; ignore cache-buster `_`."""
+    """标识一页的查询参数；忽略防缓存的 `_`。"""
     return tuple(
         sorted(
             (key, tuple(values))
@@ -290,7 +287,7 @@ def _stable_request_args() -> tuple:
 
 
 def _video_response_cache_key() -> tuple:
-    """Identify one paged query within one immutable catalog generation."""
+    """在同一代不可变片库里，标识一次分页查询。"""
     existing = getattr(g, "_video_response_cache_key", None)
     if existing is not None:
         return existing
@@ -403,6 +400,7 @@ def _store_video_response(key: tuple, response: Response) -> None:
 
 
 def invalidate_response_caches() -> None:
+    """片库一代变了就清空列表和目录树的内存响应缓存。"""
     global _video_response_cache_bytes
     with diagnostic_timed_lock(
         _video_response_cache_lock,
@@ -425,14 +423,13 @@ _warming = False
 _warm_enabled = False
 
 
-# L1 warmup stays off in production: real UI requests often carry prefs
-# (e.g. ext=.mp4) that warm URLs never match, so it only steals startup
-# CPU/disk. Tests may still enable/call warm_response_caches() directly.
+# 生产环境不做 L1 预热：真实请求常带偏好（例如 ext=.mp4），对不上预热 URL，
+# 只会偷走启动时的 CPU/磁盘。测试仍可直接打开或调用 warm_response_caches()。
 _WARM_DELAY_MS = 1200
 
 
 def enable_response_cache_warm(*, schedule: bool = True) -> None:
-    """Opt-in L1 warmup for tests/experiments. Production never enables this."""
+    """测试或实验才打开的 L1 预热。生产环境不会启用。"""
     global _warm_enabled
     _warm_enabled = True
     diagnostic_emit(
@@ -448,7 +445,7 @@ def enable_response_cache_warm(*, schedule: bool = True) -> None:
 
 
 def schedule_response_cache_warm() -> None:
-    """No-op unless enable_response_cache_warm() was called (tests only)."""
+    """没调用过 enable_response_cache_warm() 就是空操作（仅测试）。"""
     if not _warm_enabled:
         return
     gen = int(STATE.get("lib_gen") or 0)
@@ -503,7 +500,7 @@ def schedule_response_cache_warm() -> None:
 
 
 def warm_response_caches() -> None:
-    """Pre-fill L1 list/tree responses for the default first page and category tags."""
+    """为默认首页和分类标签预先填好 L1 列表/目录树响应。"""
     global _warm_generation, _warming
     gen = int(STATE.get("lib_gen") or 0)
     if gen <= 0 or STATE.get("scanning"):
@@ -728,7 +725,7 @@ def _serve_cached_videos_response():
     if not hasattr(g, "_diag_started"):
         g._diag_started = time.perf_counter()
         g._diag_request_id = diagnostic_request_id()
-    # This hook can return before later before_request handlers run.
+    # 这个钩子若直接返回响应，后面的 before_request 就不会再跑。
     try:
         _off = max(0, int(request.args.get("offset", 0) or 0))
     except ValueError:
@@ -809,7 +806,7 @@ def _serve_cached_videos_response():
 
 @app.before_request
 def _let_foreground_requests_preempt_thumbnails():
-    """Give list rendering and playback a quiet window between ffmpeg jobs."""
+    """在 ffmpeg 任务之间，给列表渲染和播放让出一小段安静窗口。"""
     if request.method != "GET":
         return None
     path = request.path or ""
@@ -896,9 +893,8 @@ def _log_request_diagnostics(resp):
             elapsed_ms,
             failed=False,
         )
-        # The aggregate keeps hot-path volume cheap, but used to hide which
-        # endpoint was responsible for multi-second stalls.  Keep normal
-        # requests aggregated and emit a detailed line only for slow ones.
+        # 聚合让热路径日志保持便宜，但以前看不出是哪个端点卡了几秒。
+        # 普通请求仍只聚合；只有慢请求才打一行明细。
         if elapsed_ms >= 1000.0:
             diagnostic_perf(
                 "http_hot_path_slow",
@@ -926,12 +922,10 @@ def _log_request_diagnostics(resp):
 
 @app.after_request
 def _api_cache_policy(resp):
-    """Apply a short, generation-aware browser cache to stable list/tree data.
+    """给稳定的列表/目录树加一段很短、且认世代的浏览器缓存。
 
-    The frontend adds ``gen=<lib_gen>`` to these GET URLs.  A matching
-    generation is safe to cache briefly while the library is stable; scans and
-    updates remain ``no-store``.  The generation is also included in the ETag
-    so an expired browser entry can be revalidated without sending the body.
+    前端在这些 GET 上带 ``gen=<lib_gen>``。片库稳定且世代相符时可以短暂缓存；
+    扫描和更新仍是 ``no-store``。世代也写进 ETag，过期后可以不传正文就重新验证。
     """
     path = request.path or ""
     if not path.startswith("/api/"):
@@ -976,7 +970,7 @@ def _api_cache_policy(resp):
             if cacheable_path:
                 resp.headers["X-VG-Cache-Policy"] = "no-store-generation-mismatch-or-busy"
 
-    # Include the policy in the existing request-level cache-resolution line.
+    # 把这条策略并进已有的请求级缓存解析日志。
     try:
         cache_fields = getattr(g, "_vg_cache_fields", {}) or {}
         cache_fields.update(
@@ -1004,21 +998,36 @@ def _cache_videos_response(resp):
 @app.route("/")
 def index():
     """返回页面；用字符串注入盘符 JSON，不依赖 Jinja，避免 {{ }} 原样展示。"""
+    from vg.drives import drive_path_key
+
     page_served = time.perf_counter()
+    stage_ms: dict[str, float] = {}
+
+    def _mark(stage: str, started: float) -> None:
+        stage_ms[stage] = round((time.perf_counter() - started) * 1000.0, 1)
+
+    t0 = time.perf_counter()
     html_path = APP_DIR / "templates" / "index.html"
     html = html_path.read_text(encoding="utf-8")
     html_size = len(html)
+    _mark("read_html", t0)
+
+    drives_n = 0
     try:
+        t1 = time.perf_counter()
+        # list_drives_info 有过期缓存会立刻返回；无缓存也有枚举预算，避免堵死 GET /。
         drives = list_drives_info()
+        _mark("list_drives", t1)
+        drives_n = len(drives)
         root = STATE["root"]
         current = str(root) if root else ""
+        current_key = drive_path_key(current)
         for d in drives:
             try:
-                d["active"] = bool(current) and os.path.normcase(
-                    os.path.abspath(d["path"])
-                ) == os.path.normcase(os.path.abspath(current))
-            except OSError:
+                d["active"] = bool(current_key) and drive_path_key(d.get("path")) == current_key
+            except Exception:
                 d["active"] = False
+        t2 = time.perf_counter()
         payload = json.dumps(
             {
                 "drives": drives,
@@ -1028,8 +1037,16 @@ def index():
             },
             ensure_ascii=False,
         )
+        _mark("inject_json", t2)
     except Exception as e:
         log(f"[错误] 页面注入盘符失败: {e}")
+        diagnostic_emit(
+            "WARN",
+            "index_drives_inject_failed",
+            force=True,
+            error=repr(e),
+            **{f"ms_{k}": v for k, v in stage_ms.items()},
+        )
         payload = '{"drives":[],"current":"","scanning":false}'
     boot = f"<script>window.__BOOT_DRIVES__ = {payload};</script>"
     if "</head>" in html:
@@ -1041,6 +1058,16 @@ def index():
         f"[页面] index.html 已发送: {html_size} 字节, "
         f"视频={len(STATE.get('videos', []))}, "
         f"扫描中={STATE.get('scanning')}, 耗时={_page_serve_ms:.1f}ms"
+        f", drives={drives_n}, stages={stage_ms}"
+    )
+    diagnostic_emit(
+        "PERF",
+        "index_page_served",
+        force=_page_serve_ms >= 200.0,
+        elapsed_ms=f"{_page_serve_ms:.1f}",
+        html_bytes=html_size,
+        drives=drives_n,
+        **{f"ms_{k}": v for k, v in stage_ms.items()},
     )
     resp = Response(html, mimetype="text/html; charset=utf-8")
     _set_request_cache_layer(
@@ -1048,8 +1075,7 @@ def index():
         cache="no_store",
         source="templates/index.html",
     )
-    # Prevent browser from caching the HTML — ensures JS changes are
-    # picked up immediately on refresh without Ctrl+Shift+R.
+    # 禁止浏览器缓存这份 HTML，这样刷新就能拿到新的 JS，不必强刷。
     resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     resp.headers["Pragma"] = "no-cache"
     resp.headers["Expires"] = "0"
@@ -1073,7 +1099,7 @@ _CLIENT_LOG_LAYOUT_NOISE = {
 
 
 def _ingest_client_action(data: object) -> tuple[str, int] | None:
-    """Validate and emit one browser event; return an HTTP error when rejected."""
+    """校验并记录一条浏览器事件。拒绝时返回 HTTP 错误文案和状态码。"""
     if not isinstance(data, dict):
         diagnostic_emit(
             "WARN",
@@ -1126,7 +1152,7 @@ def _ingest_client_action(data: object) -> tuple[str, int] | None:
     }:
         diagnostic_aggregate("client_player_noise")
         return None
-    # Client fields may reuse names already passed as kwargs (request_id, action).
+    # 客户端字段可能撞上已经作为关键字传入的名字（request_id、action）。改名再写日志。
     renamed = {
         "request_id": "related_request_id",
         "action": "target_action",
@@ -1157,7 +1183,7 @@ def _ingest_client_action(data: object) -> tuple[str, int] | None:
 
 @app.route("/api/client-log", methods=["POST"])
 def api_client_log():
-    """Receive browser diagnostics; INFO events may arrive in bounded batches."""
+    """接收浏览器诊断。INFO 可以成批到来，但一批有上限。"""
     ingest_started = time.perf_counter()
     data = request.get_json(silent=True)
     if isinstance(data, dict) and "events" in data:
@@ -1195,9 +1221,8 @@ def api_client_log():
 
 
 def _tree_cache_key(lib: str) -> tuple:
-    # Scanning/updating only overlay status fields at serialize time; the
-    # heavy tree payload is keyed by catalog identity so a background
-    # count (updating True→False) does not rebuild the tree.
+    # 扫描/更新只在序列化时盖上状态字段。重的目录树按片库身份做键，
+    # 后台计数从 updating True 变成 False 时不必重建整棵树。
     return (
         int(STATE.get("lib_gen") or 0),
         id(STATE.get("videos")),
@@ -1237,10 +1262,9 @@ def _build_tree_payload(lib: str) -> dict:
     scope_ms = (time.perf_counter() - scope_started) * 1000.0
 
     # ------------------------------------------------------------------
-    # Disk-cache read attempt (tree + facets for the unified case).
-    # Skip during a scan: STATE["lib_gen"] bumps every publish and the
-    # live catalog is only partially built, so reads would almost always
-    # signature-mismatch and waste I/O.
+    # 尝试读磁盘缓存（统一片库的目录树 + 筛选面）。
+    # 扫描中跳过：每次发布都会抬 STATE["lib_gen"]，实时片库还不完整，
+    # 读出来几乎总会签名不符，白花一次 I/O。
     # ------------------------------------------------------------------
     tree_cache_stats: dict | None = None
     facets_disk_stats: dict | None = None
@@ -1263,7 +1287,7 @@ def _build_tree_payload(lib: str) -> dict:
         load_facets_disk_cache = None  # type: ignore
         load_tree_disk_cache = None  # type: ignore
 
-    # Tree read attempt
+    # 尝试读取目录树缓存
     tree_started = time.perf_counter()
     tree = None
     if load_tree_disk_cache is not None:
@@ -1279,7 +1303,7 @@ def _build_tree_payload(lib: str) -> dict:
         ev = tree_cache_stats.pop("event", "tree_disk_cache_load")
         if tree_cache_stats.get("hit"):
             tree_cache_stats["tree_ms_if_recompute"] = (
-                f"{tree_ms:.1f}"  # total actually spent reading the cache
+                f"{tree_ms:.1f}"  # 实际花在读缓存上的时间
             )
             emit_load_log("PERF", ev, force=True, from_build_tree=True, **tree_cache_stats)
         elif tree_cache_stats.get("miss_reason"):
@@ -1293,8 +1317,8 @@ def _build_tree_payload(lib: str) -> dict:
             cache_path=(tree_cache_stats or {}).get("cache_path", ""),
         )
 
-    # Prefer precomputed facets for the unified catalog; scoped views recompute.
-    # Also reject cache when it disagrees with the folder tree (same video source).
+    # 统一片库优先用算好的筛选面；带作用域的视图重算。
+    # 和文件夹树对不上（同一批视频）的缓存也丢掉。
     facets = STATE.get("facets") or {}
     tree_count = int((tree or {}).get("count") or 0)
     use_cached = (
@@ -1304,10 +1328,8 @@ def _build_tree_payload(lib: str) -> dict:
         and int(facets.get("count") or -1) == tree_count
         and not scanning
     )
-    # If STATE["facets"] is not usable but we have a valid disk cache for the
-    # whole-library facets (lib="" matches disk cache's unified scope), fill
-    # it from disk so we skip the per-video counting loop.  Scoped libs always
-    # recompute — the disk facets file only describes the union.
+    # STATE["facets"] 不能用、但全库筛选面的磁盘缓存仍有效时（lib="" 对得上统一作用域），
+    # 从磁盘填上，跳过逐条计数。带作用域的 lib 一律重算——磁盘上的筛选面文件只描述全集。
     if not use_cached and not lib and not scanning and load_facets_disk_cache is not None:
         loaded_facets, fs = load_facets_disk_cache(len(videos))
         facets_disk_stats = fs
@@ -1453,17 +1475,11 @@ def _build_tree_payload(lib: str) -> dict:
     mounts = roots_summary(videos)
     mounts_ms = (time.perf_counter() - mounts_started) * 1000.0
 
-    # Warm on-disk caches lazily (only_if_missing=True) for this payload if
-    # we were forced to recompute any of it.  This is the secondary write
-    # path; the primary one is ``apply_catalog_to_state`` +
-    # ``publish_unified_library``.  Here we cover the edge cases where the
-    # cache file did not exist at state-publish time (e.g. first run on a
-    # new ``STATE["cache_dir"]`` after switching privacy settings, or a
-    # manual deletion of the cache dir while the app runs).
-    #
-    # All write calls are fully wrapped in try/except and self-log via
-    # ``emit_save_log``/diagnostic_error; any exception must not break the
-    # tree response because the in-memory payload is still valid.
+    # 这次若被迫重算，就懒预热磁盘缓存（only_if_missing=True）。
+    # 这是次要写入；主路径是 ``apply_catalog_to_state`` + ``publish_unified_library``。
+    # 这里补的是发布时缓存文件还不存在的边角（第一次跑、换了隐私设置后的新缓存目录、
+    # 或运行中手动删了缓存目录）。
+    # 写入都包在 try/except 里，自己打日志。内存里的载荷仍然有效，异常不能弄坏目录树响应。
     warm_facets_result: dict = {}
     warm_tree_result: dict = {}
     if not scanning and len(videos) > 0:
@@ -1474,8 +1490,7 @@ def _build_tree_payload(lib: str) -> dict:
                 save_tree_disk_cache as _bs_save_tree,
             )
 
-            # Facets warm: only for lib="" (unified scope matches the disk
-            # facets schema count field exactly).
+            # 筛选面只在 lib="" 时预热（统一作用域和磁盘文件里的 count 正好一致）。
             if not lib:
                 composed_facets = {
                     "types": types,
@@ -1508,7 +1523,7 @@ def _build_tree_payload(lib: str) -> dict:
                         **warm_facets_result,
                     )
 
-            # Tree warm: for any lib (we compute per-scope trees).
+            # 目录树对任何 lib 都预热（每个作用域各算一棵）。
             warm_tree_result = _bs_save_tree(
                 lib, tree, len(videos), only_if_missing=True
             )
@@ -1605,8 +1620,8 @@ def api_tree():
     if heavy is None:
         try:
             heavy = _build_tree_payload(lib)
-            # Catalog identity is in the cache key; scanning/updating are overlaid
-            # at serialize time so a background count does not rebuild the tree.
+            # 片库身份已经在缓存键里。扫描/更新在序列化时盖上去，
+            # 后台计数变化不会因此重建目录树。
             _store_tree_payload(cache_key, heavy)
         except Exception as exc:
             diagnostic_error(
@@ -2852,12 +2867,11 @@ def api_rescan():
 
 
 def _cache_dir_from_root_hint(root_hint: str | None) -> Path | None:
-    """Resolve a scan-root hint to its thumb cache without catalog lookup.
+    """把扫描根提示解析成预览图缓存目录，不查片库。
 
-    Used by /thumb hot path so already-generated .vgt files do not wait on
-    find_video_by_id over multi-thousand catalogs (which starved waitress).
-    Skips ensure_cache_dir's legacy cleanup — that belongs on scan, not every
-    image request.
+    /thumb 热路径用它：已经生成的 .vgt 不必干等 find_video_by_id 扫几千行
+    （那会饿死 waitress）。跳过 ensure_cache_dir 的旧目录清理——那是扫描的事，
+    不是每次图片请求的事。
     """
     raw = (root_hint or "").strip()
     if not raw:
@@ -2884,7 +2898,7 @@ def _cache_dir_from_root_hint(root_hint: str | None) -> Path | None:
 
 
 def _catalog_caches_for_roots(roots: list[str]) -> list[Path]:
-    """Resolve only roots that already have a catalog.sqlite."""
+    """只解析已经有 catalog.sqlite 的根。"""
     from vg.catalog_db import catalog_exists
 
     out: list[Path] = []
@@ -2928,6 +2942,7 @@ def _serve_thumb_jpeg(cache: Path | None, file_id: str):
 
 @app.route("/thumb/<vid>")
 def thumb(vid: str):
+    """返回预览图。已有 .vgt 直接出图；否则排队截帧，或回 503 占位图。"""
     if not re.fullmatch(r"[a-f0-9]{16}", vid):
         diagnostic_emit(
             "WARN",
@@ -2949,18 +2964,15 @@ def thumb(vid: str):
     }
 
     def _deferred_placeholder(*, temporary: bool = True, reason: str = "queued"):
-        """SVG stand-in for missing thumbs.
+        """还没有预览图时的 SVG 占位。
 
-        temporary=True  → still generating / scan in progress: Retry-After so
-                          the card loader may try again.
-        temporary=False → permanently unavailable (no catalog row, persisted
-                          failure, no video stream): no Retry-After; frontend
-                          must stop hammering the same id.
+        temporary=True：仍在生成或扫描中，带 Retry-After，卡片可以再试。
+        temporary=False：永久不可用（没有片库行、已记录的失败、没有视频流）。
+        不带 Retry-After，前端必须停止反复请求同一个 id。
         """
         headers = {**placeholder_headers}
-        # HTTP header values must be latin-1. Chinese reasons (e.g. 无视频流)
-        # used to hide X-VG-Thumb-Status from fetch(), so the browser kept
-        # retrying permanently-failed thumbs.
+        # HTTP 头的值必须是 latin-1。中文原因（例如「无视频流」）曾经让
+        # fetch() 看不到 X-VG-Thumb-Status，浏览器就会一直重试已经失败的预览图。
         reason_code = str(reason or "queued")
         low = reason_code.casefold()
         if "无视频" in reason_code or "no video" in low:
@@ -2979,7 +2991,7 @@ def thumb(vid: str):
             headers["X-VG-Thumb-Reason"] = reason_code
             cache_tag = "missing_or_generation_queued"
         else:
-            # Brief private cache cuts WARN spam when a stuck card still polls.
+            # 短 private 缓存：卡住的卡片还在轮询时，少刷一串 WARN。
             headers["Cache-Control"] = "private, max-age=120"
             headers["X-VG-Thumb-Status"] = "unavailable"
             headers["X-VG-Thumb-Reason"] = reason_code
@@ -2998,8 +3010,8 @@ def thumb(vid: str):
             headers=headers,
         )
 
-    # Fast path: cards already pass owning root + thumb_id. Existing .vgt
-    # must be served without scanning the in-memory catalog.
+    # 快路径：卡片已经带了所属根和 thumb_id。已有的 .vgt 必须直接返回，
+    # 不能再去扫内存片库。
     hint_cache = _cache_dir_from_root_hint(prefer_root)
     served = _serve_thumb_jpeg(hint_cache, vid)
     if served is not None:
@@ -3009,7 +3021,7 @@ def thumb(vid: str):
         served = _serve_thumb_jpeg(Path(active) if active else None, vid)
         if served is not None:
             return served
-        # Try every known disk cache before any catalog lookup.
+        # 先试每个已知盘的缓存，再考虑查片库。
         for lib in (STATE.get("disk_libs") or {}).values():
             if not isinstance(lib, dict):
                 continue
@@ -3020,16 +3032,13 @@ def thumb(vid: str):
             if served is not None:
                 return served
 
-    # Root hint was given but file is not ready yet: do not block on
-    # ensure_library / full-catalog search for deferred card loads.
+    # 带了根提示但文件还没好：延迟加载的卡片不能堵在 ensure_library 或全库搜索上。
     if prefer_root and defer:
         note_frontend_activity(0.8, source=f"thumb_deferred:{prefer_root[:40]}")
         item = None
         if STATE.get("scanning") or STATE.get("updating"):
-            # The scan owns the catalog/cache transition.  Loading the whole
-            # root here only delays the 503 placeholder and contends with the
-            # writer; the browser will retry after the scan publishes a new
-            # generation.
+            # 扫描占着片库/缓存的切换。这里整根加载只会拖住 503 占位，还和写者抢锁。
+            # 浏览器会在扫描发布新一代之后再试。
             diagnostic_emit_rate_limited(
                 "INFO",
                 "thumbnail_deferred_lookup_skipped",
@@ -3072,10 +3081,9 @@ def thumb(vid: str):
                     temporary=False,
                     reason="persisted_failure",
                 )
-            # Metadata probing marks audio-only/corrupt containers as ``bad``.
-            # They cannot produce a video frame, so queueing ffmpeg here only
-            # repeats a 300-500ms failure for every thumbnail retry (and floods
-            # the log with ``thumbnail_source_no_video_stream`` warnings).
+            # 探测会把纯音频或损坏容器标成 ``bad``。它们截不出画面，
+            # 这里再排队 ffmpeg 只是每次重试都空耗 300–500ms，
+            # 并刷屏 ``thumbnail_source_no_video_stream``。
             bad_reason = str(item.get("bad_reason") or "").casefold()
             if item.get("bad") and ("无视频流" in bad_reason or "no video" in bad_reason):
                 diagnostic_aggregate("thumbnail_generation_skipped_no_video_stream")
@@ -3139,8 +3147,8 @@ def thumb(vid: str):
             operation_id=getattr(g, "_diag_operation_id", ""),
         )
         diagnostic_aggregate("thumbnail_placeholder")
-        # No catalog row, ffmpeg, or cache: stop Retry-After. A later library
-        # generation rearms the card; polling the same missing id does not.
+        # 没有片库行、ffmpeg 或缓存：停掉 Retry-After。以后的片库世代会重新武装这张卡片；
+        # 反复请求同一个缺失 id 不会。
         return _deferred_placeholder(
             temporary=False,
             reason=unavailable_reason,
@@ -3264,9 +3272,8 @@ def thumb(vid: str):
         video_id=vid,
         file_id=file_id,
     )
-    # Non-deferred / final fallback. Missing catalog row can still appear after
-    # a later disk index load — keep that temporary. Real "unavailable" stays
-    # permanent so clients stop hammering.
+    # 非延迟请求的最后退路。缺片库行仍可能在稍后的磁盘索引加载后出现，这种保持可重试。
+    # 真正的「不可用」保持永久，客户端才会停止猛打。
     return _deferred_placeholder(
         temporary=not bool(item),
         reason="unavailable" if item else "item_not_found",
@@ -3281,6 +3288,7 @@ def _playback_route_failure(
     status: int = 404,
     **fields,
 ) -> None:
+    """播放路由失败时打一条 WARN。调用方负责接着 abort。"""
     diagnostic_emit(
         "WARN",
         "playback_route_failed",
@@ -3556,16 +3564,15 @@ def api_info(vid: str):
     if not item:
         _playback_route_failure("api_info", "video_not_found", vid, root=prefer_root)
         abort(404)
-    # Refresh has_thumb from disk/.vgt — catalog rows can lag behind bulk fill.
+    # 从磁盘上的 .vgt 刷新 has_thumb。片库行可能落后于批量补图。
     attach_thumb_meta(item)
-    # Player open always fills missing duration, audio codec, resolution, fps,
-    # bitrate and video codec in one ffprobe. Settings switches only gate bulk scan.
-    # A complete catalog row is not probed again.
+    # 打开播放页时，缺的时长、音频编码、分辨率、fps、码率和视频编码一次 ffprobe 补齐。
+    # 设置开关只约束批量扫描。片库行已经齐全就不再探测。
     kind = item.get("kind") or ""
     ext = (item.get("ext") or "").lower()
     stream_like = kind in ("m3u8", "ts_set") or ext == ".m3u8"
-    # Picture meta plus size/duration can yield bitrate with no ffprobe and
-    # without invalidating the list/tree caches. Playlists have no single file size.
+    # 有画面元数据再加大小和时长，可以不跑 ffprobe 就算出码率，也不必作废列表/目录树缓存。
+    # 播放列表没有单一文件大小。
     metadata_changed = False if stream_like else remember_cached_bitrate(item)
     inc_duration = not _duration_already_known(item)
     inc_audio = not _audio_already_known(item)
@@ -3633,8 +3640,8 @@ def api_info(vid: str):
         )
     if metadata_changed:
         try:
-            # Probe fields are not list/tree data. Bumping lib_gen here drops
-            # the cached pages for the whole library after every first open.
+            # 探测字段不是列表/目录树数据。这里若递增 lib_gen，每次第一次打开
+            # 都会丢掉全库的分页缓存。
             save_library_item(item, bump_gen=False)
         except Exception as exc:
             diagnostic_error(
@@ -3771,7 +3778,7 @@ def _local_path_for_item(item: dict) -> Path | None:
 
 
 def _client_play_url(vid: str, item: dict, prefer_root: str | None) -> str:
-    """Absolute HTTP URL that another device can open in its own player."""
+    """另一台设备能在自己的播放器里打开的绝对 HTTP 地址。"""
     from urllib.parse import quote
 
     kind = item.get("kind") or ""
@@ -4423,7 +4430,7 @@ def _finish_cover_seek_job(job: dict, item: dict, cache, file_id: str, seek: flo
 
 @app.route("/api/thumb/job/<job_id>")
 def api_thumb_job(job_id: str):
-    """Poll cover-seek job started by POST /api/thumb/<vid>."""
+    """轮询 POST /api/thumb/<vid> 发起的封面截帧任务。"""
     if not re.fullmatch(r"[a-f0-9]{8,32}", job_id or ""):
         return jsonify({"ok": False, "msg": "无效任务 id"}), 400
     with _cover_jobs_lock:
@@ -4510,8 +4517,7 @@ def api_thumb_set(vid: str):
     if not src:
         return jsonify({"ok": False, "msg": "无法定位视频文件"}), 404
     # 若传 current：用播放器当前时间（前端传入）
-    # This route is an explicit user retry; clear the persisted negative
-    # marker before forcing a new ffmpeg attempt.
+    # 这是用户明确重试。先清掉落盘的失败标记，再强制重新跑 ffmpeg。
     clear_thumbnail_failure(item)
     job_id = secrets.token_hex(8)
     root_s = prefer_root or item.get("_lib_root") or item.get("root") or ""

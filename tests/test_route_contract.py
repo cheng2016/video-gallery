@@ -19,6 +19,7 @@ EXPECTED_ROUTES = {
     ("/api/convert-mp4/job/<job_id>", frozenset({"GET"})),
     ("/api/convert-mp4/job/<job_id>/cancel", frozenset({"POST"})),
     ("/api/convert/batch", frozenset({"POST"})),
+    ("/api/convert/candidates", frozenset({"GET"})),
     ("/api/convert/queue", frozenset({"GET"})),
     ("/api/delete", frozenset({"POST"})),
     ("/api/drives", frozenset({"GET"})),

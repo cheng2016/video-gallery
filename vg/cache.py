@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Encrypted thumb vault and index persistence."""
+"""加密预览图保险库，以及索引的落盘。"""
 from __future__ import annotations
 
 import hashlib
@@ -28,6 +28,7 @@ _index_locks: dict[str, threading.RLock] = {}
 
 
 def _index_lock(cache: Path) -> threading.RLock:
+    """每个缓存目录一把可重入锁，串行化这份索引的读写。"""
     try:
         key = str(cache.resolve()).casefold()
     except OSError:
@@ -40,6 +41,7 @@ def _index_lock(cache: Path) -> threading.RLock:
         return lock
 
 def _thumb_cache_key(vid: str, cache: Path | None = None) -> str:
+    """内存 JPEG 的键：缓存目录（大小写不敏感）+ 视频 id，避免多盘串图。"""
     return f"{str(cache.resolve()).casefold()}|{vid}" if cache else vid
 
 
@@ -87,11 +89,12 @@ def thumb_cache_invalidate(vid: str | None = None, cache: Path | None = None) ->
         else:
             _thumb_jpeg_cache.clear()
             _state._thumb_jpeg_cache_bytes = 0
-    # A regenerated .vgt must not stay stuck behind an earlier disk-miss.
+    # 重新生成的 .vgt 不能继续被先前的磁盘未命中挡住。
     thumb_neg_cache_clear(vid)
 
 
 def _ensure_vault_key() -> bytes:
+    """读或创建 32 字节保险库密钥。读失败时，旧 .vgt 可能解不开。"""
     VGDATA_DIR.mkdir(parents=True, exist_ok=True)
     if KEY_FILE.exists():
         _clear_path_attrs_windows(KEY_FILE)
@@ -188,19 +191,11 @@ def thumb_file_ready(cache: Path | None, vid: str) -> bool:
 
 
 def thumb_stat(cache: Path | None, vid: str) -> tuple[bool, int]:
-    """Single-stat form of (thumb_file_ready, thumb_version).
+    """一次 ``os.stat`` 同时给出 (文件就绪, 版本 mtime)。
 
-    The previous ``attach_thumb_meta`` flow called ``thumb_file_ready``
-    followed by ``thumb_version`` for every positive match.  Each call
-    issues its own ``Path.exists()`` + ``Path.stat()``, so a single video
-    cost two disk stats.  On Windows against spinning disks (and worse
-    across multiple drives D/E/F/G), this compounded to >1.1s for a
-    single 18-video page request:
-
-        [PERF] api_videos_sql ... thumb_meta_ms=1184.9 ...
-
-    This helper performs exactly one ``os.stat`` and returns both the
-    "ready" boolean and the version (mtime) int.
+    以前 ``attach_thumb_meta`` 对每个命中先 ``thumb_file_ready`` 再
+    ``thumb_version``，各做一次 exists + stat。一页 18 部在机械盘上
+    （多盘 D/E/F/G 更明显）能超过 1 秒：``thumb_meta_ms=1184.9``。
     """
     if not cache or not vid:
         return (False, 0)
@@ -218,9 +213,8 @@ def read_thumb_jpeg(cache: Path, vid: str) -> bytes | None:
     from vg.privacy import unpack_thumb_bytes
 
     def mark_request_layer(layer: str, elapsed_ms: float) -> None:
-        # Keep the cache module independent from Flask at import time.  When
-        # called by /thumb/<vid>, this request-local marker is picked up by
-        # vg.web's after-request logger and exposed as X-VG-Cache-Layer.
+        # 导入时不依赖 Flask。/thumb/<vid> 调用时，这个请求内标记会被
+        # vg.web 的 after-request 读走，并写进响应头 X-VG-Cache-Layer。
         try:
             from flask import g
 
@@ -404,23 +398,17 @@ def _normalize_folder_counts(raw: object) -> dict[str, int]:
 
 
 def read_index_counts(cache: Path) -> tuple[int | None, dict[str, int] | None]:
-    """Return (file_count, folder_counts). Both None when the catalog has no counts."""
+    """返回 (file_count, folder_counts)。片库没有计数时两者都是 None。"""
     from vg.catalog_db import read_catalog_counts
 
     return read_catalog_counts(cache)
 
 
 def list_thumb_ids(cache: Path | None) -> set[str]:
-    """Stem names of .vgt files in one cache directory (one readdir, no video disk).
+    """一个缓存目录里 .vgt 的主文件名（一次 readdir，不碰视频盘）。
 
-    Uses ``os.scandir`` instead of ``Path.glob + is_file``.  The previous
-    glob-based form issued a fresh ``stat`` for every entry, which on a
-    2785-file cache directory added up to >700 ms per call:
-
-        [PERF] fill_thumbs_for_videos elapsed_ms=725.3 ... cached=2785
-
-    ``scandir`` already carries the file type from the directory read on
-    Windows, so no per-entry stat is needed.
+    用 ``os.scandir`` 而不是 ``Path.glob + is_file``。旧写法对每个条目再 stat，
+    两千多个文件的目录一次能到 700ms 以上。Windows 上 scandir 读目录时已经带了文件类型。
     """
     ids: set[str] = set()
     if not cache:
@@ -435,8 +423,7 @@ def list_thumb_ids(cache: Path | None) -> set[str]:
                     if entry.is_file(follow_symlinks=False):
                         ids.add(name[: -len(THUMB_EXT)])
                 except OSError:
-                    # Stale entry / permission glitch — still count by name so
-                    # the caller does not needlessly regenerate the thumb.
+                    # 过期条目或权限抖动：仍按文件名计入，避免调用方无谓地重新截帧。
                     ids.add(name[: -len(THUMB_EXT)])
     except OSError as exc:
         from vg.diagnostics import error
@@ -451,7 +438,7 @@ def cleanup_thumb_files(
     *,
     max_bytes: int = 20 * 1024 * 1024 * 1024,
 ) -> tuple[int, int]:
-    """Remove orphan thumbs, then oldest unprotected files above soft quota."""
+    """先删不在保留集里的孤儿预览图；超过软配额再从最旧的开始删（以后还能重新截）。"""
     if not cache:
         return 0, 0
     cache = Path(cache)
@@ -485,7 +472,7 @@ def cleanup_thumb_files(
     orphan_removed = removed
     quota_removed = 0
     if total > max_bytes:
-        # Soft quota only removes oldest files; they can be regenerated later.
+        # 软配额只删最旧的；这些文件以后还能重新生成。
         for _mtime, size, path, vid in sorted(candidates):
             if total <= max_bytes:
                 break
@@ -529,7 +516,7 @@ def save_index(
     file_count: int | None = None,
     folder_counts: dict[str, int] | None = None,
 ) -> bool:
-    """Persist one root's catalog to SQLite (no whole-JSON rewrite)."""
+    """把一个根的片库写入 SQLite（不再整份重写 JSON）。"""
     from vg.catalog_db import save_catalog
 
     from vg.diagnostics import timed_lock
@@ -556,14 +543,13 @@ def save_index(
             return False
 
 
-# Per-root cache_dir cache: avoids repeated is_dir() / ensure_cache_dir() calls
-# for every video in a page (all videos on the same root share one cache dir).
+# 按根记住 cache_dir：同一页的视频多半共用一个根，避免每条都 is_dir / ensure_cache_dir。
 _cache_dir_by_root: dict[str, Path | None] = {}
 _cache_dir_by_root_lock = threading.Lock()
 
 
 def _resolve_cache_dir_for_item(v: dict) -> Path | None:
-    """Resolve cache_dir with per-root memoisation (one is_dir per root)."""
+    """按根备忘解析 cache_dir（每个根只做一次 is_dir）。"""
     raw = (v.get("_lib_cache") or "").strip()
     if raw:
         p = Path(raw)
@@ -589,20 +575,26 @@ def _resolve_cache_dir_for_item(v: dict) -> Path | None:
     return Path(cache) if cache else None
 
 
-# Negative thumb cache: remember videos confirmed to have no thumb so we skip
-# the file-system stat on subsequent calls.  Cleared whenever lib_gen changes
-# (scan may have generated new thumbs).
+# 负缓存：确认没有预览图的视频，后续调用跳过文件系统 stat。
+# lib_gen 一变就清空（扫描可能刚生成了新图）。
 _thumb_neg_cache: dict[str, bool] = {}
 _thumb_neg_cache_gen: int = -1
 _thumb_neg_cache_lock = threading.Lock()
 _THUMB_NEG_CACHE_MAX = 8192
 
 
-def thumb_neg_cache_clear(vid: str | None = None) -> None:
-    """Drop negative has_thumb answers so a newly written .vgt is visible."""
+def thumb_neg_cache_clear(vid: str | None = None, cache: Path | None = None) -> None:
+    """丢掉 has_thumb 的否定答案，让新写入的 .vgt 立刻可见。"""
     with _thumb_neg_cache_lock:
-        if vid:
-            _thumb_neg_cache.pop(vid, None)
+        if vid and cache:
+            _thumb_neg_cache.pop(_thumb_cache_key(vid, cache), None)
+        elif vid:
+            # The same source id can exist in multiple disk catalogs. Clear
+            # every disk-specific miss for this id after regenerating a thumb.
+            suffix = f"|{vid}"
+            for key in list(_thumb_neg_cache):
+                if key == vid or key.endswith(suffix):
+                    _thumb_neg_cache.pop(key, None)
         else:
             _thumb_neg_cache.clear()
 
@@ -613,8 +605,8 @@ def attach_thumb_meta(v: dict) -> dict:
     from vg.diagnostics import aggregate
 
     vid = thumb_id_for_item(v) or (v.get("id") or "")
-    # Trust scan/index flags on the hot list path — re-statting every card on
-    # each channel switch made post-scan browsing hitch on large libraries.
+    # 热列表相信扫描/索引里的标记。每次切频道都对每张卡片重新 stat，
+    # 大片库扫完后浏览会卡。
     if v.get("has_thumb") and vid:
         if not v.get("thumb_id"):
             v["thumb_id"] = vid
@@ -628,25 +620,8 @@ def attach_thumb_meta(v: dict) -> dict:
         aggregate("attach_thumb_meta_neg_cache", 0.0)
         return v
 
-    # Negative cache: if we already confirmed this video has no thumb in the
-    # current generation, skip the file-system checks entirely.
-    global _thumb_neg_cache_gen
-    cur_gen = int(STATE.get("lib_gen") or 0)
-    if cur_gen != _thumb_neg_cache_gen:
-        with _thumb_neg_cache_lock:
-            _thumb_neg_cache.clear()
-            _thumb_neg_cache_gen = cur_gen
-    if vid:
-        with _thumb_neg_cache_lock:
-            if _thumb_neg_cache.get(vid):
-                v["has_thumb"] = False
-                v["thumb_v"] = 0
-                aggregate("attach_thumb_meta_neg_cache", 0.0)
-                return v
-
     cache = _resolve_cache_dir_for_item(v) or STATE.get("cache_dir")
-    # Prefer the stamped owner root so SQL-backed list rows still resolve .vgt
-    # without falling back to the active disk cache.
+    # 优先用盖好的所属根，这样 SQL 列表行仍能找到 .vgt，不必退回当前活动盘缓存。
     if cache is None:
         root = (v.get("root") or v.get("_lib_root") or "").strip()
         if root:
@@ -656,15 +631,34 @@ def attach_thumb_meta(v: dict) -> dict:
                 cache = resolve_cache_dir_for_root(Path(root))
             except OSError:
                 cache = None
-    # In-memory LRU hit short-circuits before any disk stat.
+
+    # 负缓存必须按缓存目录隔离。同一 id 可在多盘并存，盘 A 的缺图不能
+    # 把盘 B 里存在的同名 id 误判成缺图。
+    neg_key = _thumb_cache_key(vid, cache) if cache else vid
+    # 这一代已经确认没有预览图，就完全跳过文件系统检查。
+    global _thumb_neg_cache_gen
+    cur_gen = int(STATE.get("lib_gen") or 0)
+    if cur_gen != _thumb_neg_cache_gen:
+        with _thumb_neg_cache_lock:
+            _thumb_neg_cache.clear()
+            _thumb_neg_cache_gen = cur_gen
+    if vid:
+        with _thumb_neg_cache_lock:
+            if _thumb_neg_cache.get(neg_key):
+                v["has_thumb"] = False
+                v["thumb_v"] = 0
+                aggregate("attach_thumb_meta_neg_cache", 0.0)
+                return v
+
+    # 内存 LRU 命中时，在任何磁盘 stat 之前就返回。
     if cache and vid and thumb_cache_get(vid, cache) is not None:
         v["has_thumb"] = True
         v["thumb_v"] = thumb_version(cache, vid) or 1
         v["thumb_id"] = vid
         aggregate("attach_thumb_meta_mem_hit", 0.0)
         return v
-    # Single os.stat for both "ready" and "version" instead of calling
-    # thumb_file_ready + thumb_version separately (two stats per video).
+    # 一次 os.stat 同时得到「就绪」和「版本」，不必分别调用
+    # thumb_file_ready 和 thumb_version（每部两次 stat）。
     ready, ver = thumb_stat(cache, vid) if (cache and vid) else (False, 0)
     if ready:
         v["has_thumb"] = True
@@ -672,10 +666,10 @@ def attach_thumb_meta(v: dict) -> dict:
         v["thumb_id"] = vid
         aggregate("attach_thumb_meta_disk_hit", 0.0)
         return v
-    # Record negative result so the next call for this video is O(1).
+    # 记下否定结果，下次查这部就是 O(1)。
     if vid:
         with _thumb_neg_cache_lock:
-            _thumb_neg_cache[vid] = True
+            _thumb_neg_cache[neg_key] = True
             while len(_thumb_neg_cache) > _THUMB_NEG_CACHE_MAX:
                 _thumb_neg_cache.pop(next(iter(_thumb_neg_cache)), None)
     v["has_thumb"] = False

@@ -1001,8 +1001,23 @@ def media_job_snapshot(item: dict, path: Path | None) -> dict | None:
     except OSError:
         return None
     if item.get("kind") not in ("m3u8", "ts_set"):
-        if stat.st_size != int(item.get("size") or 0) or stat.st_mtime != float(item.get("mtime") or 0):
-            return None
+        # Older catalog rows (and callers constructing a lightweight item)
+        # may not carry the source stat fields yet.  Treat missing fields as
+        # unknown and let the probe proceed.  Comparing them with a default
+        # zero would make every such row look stale and silently skip the
+        # on-demand metadata worker.
+        if "size" in item and item.get("size") is not None:
+            try:
+                if stat.st_size != int(item.get("size")):
+                    return None
+            except (TypeError, ValueError):
+                return None
+        if "mtime" in item and item.get("mtime") is not None:
+            try:
+                if stat.st_mtime != float(item.get("mtime")):
+                    return None
+            except (TypeError, ValueError):
+                return None
     snapshot = dict(item)
     snapshot["_media_source_path"] = str(path)
     snapshot["_media_source_stat"] = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)

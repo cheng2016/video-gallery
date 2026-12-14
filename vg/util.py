@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Logging and path/size helpers."""
+"""日志、路径与体积等小工具。"""
 from __future__ import annotations
 
 import sys
@@ -22,7 +22,7 @@ from vg.config import (
 from vg.state import STATE
 
 def log(msg: str) -> None:
-    """Always-visible progress summary; detailed events use diagnostics.emit."""
+    """始终可见的进度摘要；细粒度事件请用 diagnostics.emit。"""
     try:
         print(msg, flush=True)
     except Exception:
@@ -35,13 +35,14 @@ def log(msg: str) -> None:
 
 
 def log_error(event: str, exc: BaseException | None = None, **fields) -> None:
-    """Errors are always printed and durably persisted."""
+    """错误总会打印并落到持久日志。"""
     from vg.diagnostics import error
 
     error(event, exc, **fields)
 
 
 def log_perf(event: str, elapsed_ms: float, *, force: bool = False, **fields) -> None:
+    """记录阶段耗时。委托 diagnostics.perf：偏慢或 force=True 时才打出，避免刷屏。"""
     from vg.diagnostics import perf
 
     perf(event, elapsed_ms, force=force, **fields)
@@ -50,12 +51,12 @@ def log_perf(event: str, elapsed_ms: float, *, force: bool = False, **fields) ->
 def thumb_worker_count(total: int = 0, *, burst: bool = False) -> int:
     cpus = max(1, os.cpu_count() or 4)
     if burst:
-        # Leave at least 2 logical CPUs for waitress + UI while first-scan
-        # thumbnails run; full-core burst previously stalled /thumb for seconds.
+        # 首次扫盘补图时至少留 2 个逻辑核给 waitress + UI；
+        # 以前全核爆发会导致 /thumb 卡数秒。
         cap = THUMB_WORKERS_BURST if THUMB_WORKERS_BURST > 0 else max(1, cpus - 2)
         n = max(1, min(cap, max(1, cpus - 2)))
     else:
-        # Leave at least half of the logical CPUs available to the web UI/player.
+        # 日常至少留一半逻辑核给网页 UI / 播放器。
         n = max(1, min(THUMB_WORKERS_MAX, max(1, cpus // 2)))
     if total > 0:
         n = max(1, min(n, total))
@@ -63,7 +64,7 @@ def thumb_worker_count(total: int = 0, *, burst: bool = False) -> int:
 
 
 def meta_worker_count(total: int = 0) -> int:
-    """Keep bulk ffprobe below directory walks and frame extraction."""
+    """批量 ffprobe 要压在目录遍历和抽帧之下，避免抢光 CPU。"""
     cpus = max(1, os.cpu_count() or 4)
     n = max(1, min(4, cpus // 4))
     if total > 0:

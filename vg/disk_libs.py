@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Keep recently opened disk indexes so history/stream still work after switching drives."""
+"""保留最近打开过的盘索引，换盘后历史/点播仍可用。"""
 from __future__ import annotations
 
 import os
@@ -17,8 +17,9 @@ _MAX_DISK_LIBS = 12
 _libs_lock = threading.RLock()
 _scanned_caches = False
 _load_log_ts: dict[str, float] = {}
-# One SQLite catalog load per root at a time. Concurrent /thumb + /api/videos
-# used to miss disk_libs together and reopen the same 800-row catalog.
+# 每个根同一时刻只允许一次 SQLite 片库加载。以前 /thumb 与 /api/videos 并发
+# 都会 miss disk_libs，各自重开同一份几百行的 catalog。
+# Event 当「航班灯」：后来者 wait，先到者 load 完 set。
 _catalog_flight_lock = threading.Lock()
 _catalog_flights: dict[str, threading.Event] = {}
 _CATALOG_FLIGHT_WAIT_S = 60.0
@@ -77,13 +78,12 @@ def _disk_lib_snapshot(root_s: str, *, index_mtime: float | None = None) -> list
             return list(existing["by_id"].values())
     return None
 
-# Short-term cooldown for roots whose catalog is missing, so every page
-# refresh does not re-stat the same absent cache dir and re-emit WARN.
+# 片库缺失的根短暂冷却，避免每次刷新都对同一个不存在的缓存目录再 stat、再打 WARN。
 _catalog_missing_until: dict[str, float] = {}
 _CATALOG_MISSING_COOLDOWN_S = 60.0
-# Empty catalog.sqlite (0 accepted rows): same idea — do not reopen SQLite
-# on every ensure_library / publish pass during the same startup burst.
-# Keyed by cache path; invalidated when catalog mtime changes (scan wrote rows).
+# 空的 catalog.sqlite（接受 0 行）同理：同一次启动突发里，
+# ensure_library / publish 不要反复重开 SQLite。
+# 按缓存路径记；catalog mtime 变了（扫描写入了行）就失效。
 _catalog_empty_until: dict[str, float] = {}
 _catalog_empty_mtime: dict[str, float] = {}
 _CATALOG_EMPTY_COOLDOWN_S = 60.0
@@ -175,10 +175,9 @@ def _disk_lib_entry(root: str | Path | None) -> dict | None:
 
 
 def memory_catalog_ready(root: str | Path | None) -> bool:
-    """True when this root already has a usable in-memory catalog.
+    """这个根的内存片库已经能用。
 
-    ``ensure_library`` used to archive the whole active library (Path.resolve
-    per row) on every /api/videos-by-ids even when disk_libs was populated.
+    以前每次 /api/videos-by-ids 都整库归档（每行 Path.resolve），哪怕 disk_libs 已经有了。
     """
     entry = _disk_lib_entry(root)
     return bool(entry and "by_id" in entry and (entry["by_id"] or not entry.get("loading")))
@@ -286,7 +285,7 @@ def read_root_library(root: Path | str) -> list[dict] | None:
     root_s = _norm_root_str(root)
     cache = ensure_cache_dir(Path(root_s))
 
-    # Live scan snapshot beats stale index while this root is being scanned.
+    # 这张盘正在扫描时，内存里的实时快照优先于可能过期的索引。
     with _libs_guard("disk_libs_read_live"):
         existing = (STATE.get("disk_libs") or {}).get(root_s)
         if not existing:
@@ -347,10 +346,9 @@ def read_root_library(root: Path | str) -> list[dict] | None:
 
 
 def store_live_library(root: Path | str, videos: list[dict]) -> None:
-    """Publish in-progress scan results into disk_libs without writing the catalog.
+    """把进行中的扫描结果放进 disk_libs，先不写片库文件。
 
-    Lets other disks keep their indexes while the scanning disk becomes visible
-    immediately in /api/tree and /api/videos.
+    其他盘的索引保持不动；正在扫的盘可以立刻出现在 /api/tree 和 /api/videos。
     """
     root_s = _norm_root_str(root)
     try:
@@ -389,7 +387,7 @@ def store_live_library(root: Path | str, videos: list[dict]) -> None:
 
 
 def sync_disk_lib_memory(root: Path | str, videos: list[dict]) -> None:
-    """Refresh in-memory disk_libs after the catalog was written (clears live flag)."""
+    """片库落盘后刷新内存 disk_libs，并清掉 live 标记。"""
     root_s = _norm_root_str(root)
     try:
         cache = ensure_cache_dir(Path(root_s))
@@ -438,8 +436,7 @@ def save_root_library(root: Path | str, videos: list[dict]) -> list[dict]:
         clean.append(_disk_item(item, root_s, cache))
 
     by_id = {v["id"]: v for v in clean if v.get("id")}
-    # Persist SQLite outside the global disk_libs lock so mid-scan
-    # store_live / HTTP readers are not blocked for seconds.
+    # SQLite 写在全局 disk_libs 锁外面，避免扫描中的 store_live 和 HTTP 读被堵住好几秒。
     if not save_index(cache, Path(root_s), list(by_id.values())):
         raise OSError(f"保存片库索引失败: {cache}")
     with _libs_guard("disk_libs_save_index"):
@@ -496,8 +493,7 @@ def save_library_item(
         return False
     root_s = _norm_root_str(raw_root)
     cache = ensure_cache_dir(Path(root_s))
-    # SQLite I/O must not hold the global disk_libs lock — mid-scan
-    # ``store_live_library`` waited 1–3s on this (bench lock_waiting).
+    # SQLite I/O 不能占着全局 disk_libs 锁——扫描中 ``store_live_library`` 曾因此等 1–3 秒。
     n = upsert_catalog_videos(
         cache,
         root_s,
@@ -507,7 +503,7 @@ def save_library_item(
     if n <= 0:
         return False
     with _libs_guard("disk_libs_upsert_one"):
-        # Keep memory archive in sync without a full reload.
+        # 让内存档案跟上这一行，不必整库重载。
         existing = (STATE.get("disk_libs") or {}).get(root_s)
         source_id = (item.get("_thumb_id") or item.get("id") or "").strip()
         stamped = _disk_item(item, root_s, cache)
@@ -565,7 +561,7 @@ def save_library_items(
     saved = 0
     for root_s, batch in groups.items():
         cache = ensure_cache_dir(Path(root_s))
-        # Keep SQLite off the global disk_libs lock (see save_library_item).
+        # SQLite 不要占全局 disk_libs 锁（原因见 save_library_item）。
         n = upsert_catalog_videos(
             cache,
             root_s,
@@ -624,7 +620,7 @@ def save_library_items(
 
 
 def patch_library_media_items(items: list[dict], *, fields: tuple) -> int:
-    """Patch matching media fields without inserting or replacing catalog entries."""
+    """只补匹配行的探测/封面字段。不插入新行，也不整行替换片库条目。"""
     from vg.catalog_db import catalog_mtime, patch_catalog_video_fields
     from vg.schema import PROBE_RESULT_FIELDS, THUMB_RESULT_FIELDS, media_item_signature
     from vg.state import invalidate_query_caches
@@ -879,11 +875,10 @@ def _store_lib(
 
 
 def load_library_from_index(root: Path | str) -> bool:
-    """Load a disk's saved catalog into disk_libs without switching the active UI root."""
+    """把某盘已保存的片库载入 disk_libs，不切换当前界面正在看的根。"""
     from vg.catalog_db import catalog_exists, catalog_mtime, load_catalog_videos
 
-    # Hot path: by-ids / thumb already have this disk in RAM. Do not archive
-    # thousands of rows or reopen SQLite on every request.
+    # 热路径：by-ids / thumb 的内存里已经有这张盘。不要每次请求都归档几千行或重开 SQLite。
     if memory_catalog_ready(root):
         return True
     try:
@@ -893,23 +888,29 @@ def load_library_from_index(root: Path | str) -> bool:
 
         error("disk_library_root_resolve_failed", exc, root=root)
         return False
-    if not root_p.is_dir():
+    from vg.drives import check_is_dir
+
+    # 裸 is_dir 在休眠唤醒后的离线根上可能堵死 waitress。
+    is_dir, is_dir_status = check_is_dir(root_p)
+    if not is_dir:
         from vg.diagnostics import emit_rate_limited
 
+        # status=timeout/error/missing 要分清，否则会误判成「目录不存在」。
         emit_rate_limited(
             "WARN",
             "disk_library_load_skipped",
-            key=f"root_not_directory|{root_p}",
+            key=f"root_not_directory|{root_p}|{is_dir_status}",
             interval=30.0,
             force=True,
-            reason="root_not_directory",
+            reason=f"root_is_dir_{is_dir_status}",
             root=root_p,
+            is_dir_status=is_dir_status,
         )
         return False
     root_s = str(root_p)
     if memory_catalog_ready(root_s):
         return True
-    # already the active root
+    # 已经是当前活动根，归档进 disk_libs 即可。
     cur = STATE.get("root")
     if (
         cur
@@ -921,8 +922,8 @@ def load_library_from_index(root: Path | str) -> bool:
 
     cache = ensure_cache_dir(root_p)
     cache_s = str(cache)
-    # A sibling mount often probes this root before its first scan writes
-    # catalog.sqlite. If a later scan created the file, ignore the cooldown.
+    # 兄弟挂载常在首次扫描写出 catalog.sqlite 之前探这个根。
+    # 后来扫描建了文件，就忽略缺失冷却。
     if catalog_exists(cache):
         _catalog_missing_until.pop(cache_s, None)
     else:
@@ -978,18 +979,17 @@ def load_library_from_index(root: Path | str) -> bool:
             and float(existing.get("index_mtime") or 0) == index_mtime
         ):
             return True
-        # Metadata enrichment UPSERTs bump catalog mtime every few seconds.
-        # Reloading the whole SQLite catalog for every /api/videos-by-ids while
-        # that writer holds the same lock freezes waitress threads (and the UI
-        # looks like tag clicks do nothing). Keep the in-memory copy.
+        # 元数据补全的 UPSERT 每隔几秒就会改 catalog mtime。
+        # 写者还占着同一把锁时，若每个 /api/videos-by-ids 都整库重载，
+        # waitress 线程会冻住（界面像点了标签没反应）。保留内存副本。
         if (
             existing
             and existing.get("by_id")
             and is_catalog_writer_busy()
         ):
             return True
-        # Scan flushes catalog.sqlite often; reloading 778+ rows for every
-        # /thumb or history lookup stalls the UI. Keep RAM copy briefly.
+        # 扫描会频繁刷 catalog.sqlite；每次 /thumb 或历史查找都重载几百行会卡住界面。
+        # 短时间内沿用内存副本。
         if existing and existing.get("by_id"):
             loaded_at = float(existing.get("updated") or 0)
             if loaded_at and (time.time() - loaded_at) < 3.0:
@@ -1006,7 +1006,7 @@ def load_library_from_index(root: Path | str) -> bool:
             }
         else:
             existing["loading"] = True
-            # Keep serving the previous generation while we refresh.
+            # 刷新期间继续用上一版应答。
             if existing.get("by_id"):
                 pass
     leader, flight, flight_key = _begin_catalog_flight(root_s)
@@ -1103,6 +1103,28 @@ def ensure_cached_indexes_scanned() -> None:
         from vg.privacy import cache_location
 
         seen_roots: set[str] = set()
+        from vg.drives import check_is_dir
+
+        def _skip_unreachable(root_p: Path, status: str, source: str) -> None:
+            # missing 很常见（盘拔了），只对 timeout/error 打跳过说明。
+            if status not in ("timeout", "error"):
+                return
+            try:
+                from vg.diagnostics import emit_rate_limited
+
+                emit_rate_limited(
+                    "WARN",
+                    "disk_cache_root_unreachable",
+                    key=f"cache_root|{source}|{root_p}|{status}",
+                    interval=30.0,
+                    force=True,
+                    root=root_p,
+                    source=source,
+                    is_dir_status=status,
+                )
+            except Exception:
+                log(f"[跨盘] 跳过不可达根 source={source} status={status} root={root_p}")
+
         if VGDATA_DIR.is_dir():
             for db_path in VGDATA_DIR.glob(f"*/{CATALOG_DB_NAME}"):
                 root_raw = read_catalog_root(db_path.parent)
@@ -1110,11 +1132,17 @@ def ensure_cached_indexes_scanned() -> None:
                     continue
                 try:
                     root_p = Path(root_raw)
-                    if not root_p.is_dir():
+                    # 休眠唤醒后离线盘 is_dir 可能堵死；必须带超时。
+                    is_dir, status = check_is_dir(root_p)
+                    if not is_dir:
+                        _skip_unreachable(root_p, status, "vgdata_catalog")
                         continue
                 except OSError:
                     continue
-                key = str(root_p.resolve()).lower()
+                try:
+                    key = str(root_p.resolve()).lower()
+                except OSError:
+                    key = str(root_p).lower()
                 if key in seen_roots:
                     continue
                 seen_roots.add(key)
@@ -1123,9 +1151,15 @@ def ensure_cached_indexes_scanned() -> None:
         if cache_location() == "disk":
             for raw in list(STATE.get("mounted_roots") or []):
                 try:
-                    root_p = Path(raw).expanduser().resolve()
-                    if not root_p.is_dir():
+                    root_p = Path(raw).expanduser()
+                    is_dir, status = check_is_dir(root_p)
+                    if not is_dir:
+                        _skip_unreachable(root_p, status, "mounted_roots")
                         continue
+                    try:
+                        root_p = root_p.resolve()
+                    except OSError:
+                        pass
                     if not catalog_exists(root_p / THUMB_DIR_NAME):
                         continue
                     key = str(root_p).lower()
@@ -1151,13 +1185,35 @@ def discover_indexed_roots() -> list[str]:
     roots: list[str] = []
     seen: set[str] = set()
 
+    from vg.drives import check_is_dir
+
     def add(raw: str | Path | None) -> None:
         if not raw:
             return
         try:
-            path = Path(raw).expanduser().resolve()
-            if not path.is_dir():
+            path = Path(raw).expanduser()
+            is_dir, status = check_is_dir(path)
+            if not is_dir:
+                if status in ("timeout", "error"):
+                    try:
+                        from vg.diagnostics import emit_rate_limited
+
+                        emit_rate_limited(
+                            "WARN",
+                            "discover_root_unreachable",
+                            key=f"discover|{path}|{status}",
+                            interval=30.0,
+                            force=True,
+                            root=path,
+                            is_dir_status=status,
+                        )
+                    except Exception:
+                        log(f"[多盘] 发现片库跳过不可达根 status={status} root={path}")
                 return
+            try:
+                path = path.resolve()
+            except OSError:
+                pass
             value = str(path)
         except OSError:
             return
@@ -1190,13 +1246,14 @@ def discover_indexed_roots() -> list[str]:
 
 
 def ensure_library(root: str | Path | None) -> bool:
+    """确保该根的片库在 disk_libs 里。不切换当前界面正在看的盘。"""
     if not root:
         return False
     return load_library_from_index(root)
 
 
 def find_in_disk_libs(vid: str, prefer_root: str | None = None) -> dict | None:
-    """Lookup id in archived / cached disk libraries."""
+    """在已归档或已缓存的各盘片库里按 id 查找。"""
     if not vid:
         return None
     prefer = _norm_root_str(prefer_root) if prefer_root else ""
@@ -1212,7 +1269,7 @@ def find_in_disk_libs(vid: str, prefer_root: str | None = None) -> dict | None:
                 hit = (lib.get("by_id") or {}).get(vid)
                 if hit is not None:
                     return hit
-            # A root hint is an ownership constraint, not just ordering.
+            # root 提示是归属约束，不只是查找顺序。对不上就不要去别的盘凑。
             return None
         for key, lib in libs.items():
             hit = (lib.get("by_id") or {}).get(vid)

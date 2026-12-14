@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Priority scheduler for automatic thumbnail extraction.
+"""自动抽预览图的优先级调度器。
 
-All automatic thumbnail work shares a small daemon worker pool.  Visible
-thumbnail requests can promote an already queued scan job, while ordinary
-page/playback traffic briefly delays the start of the next background job.
+所有自动补图共用一小撮守护线程池。用户正在看的预览图请求可以把已排队的
+扫盘任务提升优先级；普通翻页/播放流量会短暂推迟下一档后台任务的启动，
+避免 UI 卡顿。
 """
 from __future__ import annotations
 
@@ -62,19 +62,13 @@ _fg_note_seq = 0
 
 
 def note_frontend_activity(hold_seconds: float = 0.6, source: str = "unknown") -> None:
-    """Ask not-yet-started thumbnail jobs to yield for a short quiet window.
+    """请还没开跑的抽帧任务让出一小段安静窗口。
 
-    ``source`` identifies which subsystem is keeping the "foreground busy"
-    flag alive so we can distinguish, from logs, whether a massive backlog
-    was caused by:
-      - the polling ticker calling /api/status (cheap, should yield briefly),
-      - the list view paging /api/videos (medium),
-      - visible thumbnails on /thumb/* (legitimate, must yield), or
-      - playback /stream/* (long 4s hold, expected).
-
-    A rate-limited event is emitted on large pushes so we can trace the
-    exact chain of `_foreground_until` bumps that ended up delaying a
-    batch thumbnail by 30+ seconds.
+    ``source`` 标明是谁在顶「前台忙」标记，日志里才能分清积压来自：
+    轮询 ``/api/status``（宜短让）、翻页 ``/api/videos``、可见的 ``/thumb/*``，
+    还是播放 ``/stream/*``（约 4 秒，符合预期）。
+    窗口被大幅延长时打一条限频事件，用来追是哪一串 ``_foreground_until``
+    把批量抽帧拖了几十秒。
     """
     global _foreground_until, _fg_note_seq
     hold = max(0.0, float(hold_seconds))
@@ -105,45 +99,34 @@ def note_frontend_activity(hold_seconds: float = 0.6, source: str = "unknown") -
 
 
 def batch_thumbnail_slots() -> int:
-    """How many batch ffmpeg jobs may run while the UI is active.
+    """界面活跃时仍允许同时跑多少个批量 ffmpeg。
 
-    Visible requests already have the higher queue priority and therefore run
-    before waiting batch jobs.  Reducing a large batch to one worker whenever
-    the browser polls thumbnails caused a self-sustaining backlog: every page
-    refresh extended the foreground window while hundreds of ffmpeg jobs
-    waited.  Keep all configured workers available and let priority provide
-    the fairness instead of throttling the whole batch.
+    可见请求优先级更高，本来就会排在等待中的批量任务前面。以前一有浏览器
+    轮询就把大批量压成 1 个 worker：每次刷新延长前台窗口，几百个 ffmpeg
+    干等，积压自己养自己。工人数保持配置值，公平靠优先级，不靠掐死整批。
     """
     return max(1, _worker_n)
 
 
 def _wait_for_frontend_idle() -> None:
-    """Yield briefly for visible thumbnail work, but never block a worker.
+    """给可见预览图让一下路，但绝不把 worker 停死。
 
-    The previous implementation sat in a ``while _foreground_until > now``
-    loop sleeping up to 0.1s per iteration.  When the browser kept polling
-    (status + thumbnail fetches every ~2s), ``note_frontend_activity`` kept
-    pushing ``_foreground_until`` forward and every batch worker ended up
-    parked here *simultaneously*.  The result was ``thumbnail_job_queue_wait``
-    warnings of 35+ seconds and a scan backlog that never drained while
-    anyone was browsing the page, even though ``PriorityQueue`` already
-    guarantees visible jobs run before batch jobs purely by priority value.
+    旧实现是 ``while _foreground_until > now``，每次睡最多 0.1 秒。浏览器
+    每约 2 秒轮询一次，``note_frontend_activity`` 不断把截止时间往前推，
+    所有批量 worker 会同时停在这里。结果是 ``thumbnail_job_queue_wait``
+    警告到 35 秒以上，人在翻页时扫盘积压排不完。``PriorityQueue`` 已经按
+    优先级保证可见任务先于批量任务。
 
-    The new contract is intentionally minimal: do a bounded, one-shot sleep
-    so high-priority foreground jobs that were queued right before this batch
-    job was dequeued have a chance to be claimed by one of the other
-    workers.  If the browser stays active, batch workers still make forward
-    progress (slowly) instead of being parked and creating a self-sustaining
-    backlog that explodes waited_ms.
+    现在只做一次有上限的睡眠：本任务出队前刚入队的高优先级请求，有机会被
+    其他 worker 领走。浏览器一直活跃时，批量任务仍慢慢往前走，而不是停死
+    把 waited_ms 撑爆。
     """
     started = time.monotonic()
     with _jobs_lock:
         remaining = _foreground_until - time.monotonic()
     if remaining > 0.0:
-        # Bound the yield.  120 ms is long enough for any visible request
-        # already on the queue to be picked up by another worker, but short
-        # enough that a 1822-video batch still drains in < 4 minutes on a
-        # 14-worker pool even while the UI is alive.
+        # 让路有上限。120ms 够另一个 worker 拿走队列里已有的可见请求，
+        # 又短到约 1800 部、14 个 worker 时，界面开着也能在几分钟内排完。
         time.sleep(min(0.12, remaining))
     waited = time.monotonic() - started
     if waited >= 0.05:
@@ -153,15 +136,12 @@ def _wait_for_frontend_idle() -> None:
 
 
 def _max_batch_started_during_foreground() -> int:
-    """How many batch slots may be claimed while the UI hold is active.
+    """前台占用期间，最多几个批量槽可以真正开工。
 
-    Previously *all* batch slots were deferred while ``_foreground_until``
-    was in the future which caused 100% of workers to requeue + sleep 50ms
-    over and over again.  With N workers we now allow ``ceil(N/4)`` batch
-    workers to actually start, so the backlog drains slowly even if the
-    user stays on the page, while the remaining workers remain immediately
-    available for visible thumbnail requests.  When no foreground hold is
-    active the full ``batch_thumbnail_slots()`` still applies.
+    以前 ``_foreground_until`` 还在未来时，全部批量槽都推迟，worker 会
+    反复重新入队再睡 50ms。现在允许大约 ``ceil(N/4)`` 个批量 worker 开工，
+    人停在页面上积压也会慢慢排掉，其余 worker 立刻留给可见预览图。
+    没有前台占用时，仍用完整的 ``batch_thumbnail_slots()``。
     """
     return max(1, (_worker_n + 3) // 4)
 
@@ -183,11 +163,8 @@ def _worker() -> None:
                         if other.started and other.priority >= THUMB_PRIORITY_BATCH
                     )
                     if foreground_active:
-                        # Do not let *every* worker claim a batch item while
-                        # a UI hold is active; reserve the rest for visible
-                        # work.  But also do not defer every single worker,
-                        # which previously caused the whole queue to stall
-                        # and produce 35s waited_ms while browsing.
+                        # 前台占用时不能让每个 worker 都领批量任务，其余留给可见请求。
+                        # 也不能一个都不放行：以前整队停住，翻页时 waited_ms 到 35 秒。
                         cap = _max_batch_started_during_foreground()
                     else:
                         cap = batch_thumbnail_slots()
@@ -199,10 +176,8 @@ def _worker() -> None:
                 else:
                     job.started = True
             if requeued:
-                # Reduced from 50 ms to 10 ms.  Combined with the new
-                # ``_max_batch_started_during_foreground`` cap, requeues are
-                # now far less frequent and do not need a long sleep to
-                # avoid busy looping on the PriorityQueue.
+                # 从 50ms 降到 10ms。有了开工上限后重新入队少得多，
+                # 不必靠长睡眠来避免在 PriorityQueue 上空转。
                 time.sleep(0.01)
                 continue
             if job.priority >= THUMB_PRIORITY_BATCH:
@@ -249,7 +224,7 @@ def _worker() -> None:
                         "thumbnail_job",
                         (time.monotonic() - work_started) * 1000.0,
                     )
-                # Obsolete sources must not put their replacement into failure cooldown.
+                # 返回 None 表示源已过时，不能把顶上来的新任务送进失败冷却。
                 elif result is not None:
                     with _jobs_lock:
                         _failed_until[job.key] = time.monotonic() + _THUMB_FAIL_COOLDOWN_S
@@ -273,7 +248,7 @@ def _worker() -> None:
 
 
 def ensure_thumbnail_workers(n: int | None = None) -> None:
-    """Start daemon workers; later burst scans may expand the pool, never shrink it."""
+    """拉起守护线程；后续突发扫描可以扩池，绝不缩池。"""
     global _worker_n
     want = max(1, int(n) if n is not None else thumb_worker_count())
     with _start_lock:
@@ -314,11 +289,10 @@ def submit_thumbnail_job(
     priority: int = THUMB_PRIORITY_BATCH,
     force: bool = False,
 ) -> Future:
-    """Queue one deduplicated job; lower priority numbers run first.
+    """入队一个去重任务；priority 数字越小越先跑。
 
-    A visible request may promote a batch job that is still waiting.  The old
-    queue entry is harmless: workers ignore it after the promoted entry starts.
-    ``force=True`` skips the recent-failure cooldown (explicit cover retry).
+    可见请求可以把还在等的批量任务提优先级。旧队列项无害：提升后的那条
+    一开始跑，worker 会忽略旧项。``force=True`` 跳过近期失败冷却（用户手动重试封面）。
     """
     _ensure_workers()
     with _jobs_lock:

@@ -337,7 +337,9 @@ class PlayerVideoMetaPersistTests(unittest.TestCase):
                     "probe_video_meta_done": True,
                 },
             ) as probe,
-            mock.patch("vg.disk_libs.save_library_item", return_value=True),
+            mock.patch(
+                "vg.disk_libs.patch_library_media_items", return_value=1
+            ) as persist,
             mock.patch("vg.diagnostics.emit"),
         ):
             media._player_video_meta_worker("vid-1", None, "ffmpeg", "k")
@@ -348,12 +350,14 @@ class PlayerVideoMetaPersistTests(unittest.TestCase):
             include_audio=True,
             include_video_meta=True,
         )
-        self.assertEqual(item.get("audio_codec"), "ac3")
-        self.assertTrue(item.get("audio_hard"))
-        self.assertTrue(item.get("probe_audio_done"))
-        self.assertEqual(item.get("video_codec"), "h264")
-        self.assertEqual(item.get("bitrate"), 1_500_000)
-        self.assertTrue(item.get("probe_video_meta_done"))
+        persist.assert_called_once()
+        persisted = persist.call_args.args[0][0]
+        self.assertEqual(persisted.get("audio_codec"), "ac3")
+        self.assertTrue(persisted.get("audio_hard"))
+        self.assertTrue(persisted.get("probe_audio_done"))
+        self.assertEqual(persisted.get("video_codec"), "h264")
+        self.assertEqual(persisted.get("bitrate"), 1_500_000)
+        self.assertTrue(persisted.get("probe_video_meta_done"))
 
     def test_fps30_encoder_follows_source_codec(self) -> None:
         from vg.convert import _fps30_video_encode_args

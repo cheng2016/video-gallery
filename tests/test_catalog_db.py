@@ -261,6 +261,24 @@ class CatalogDbTests(unittest.TestCase):
             {"动作": 250, "剧情": 250},
         )
 
+    def test_sql_search_treats_like_metacharacters_as_literal_text(self) -> None:
+        root = self.base / "literal-search-root"
+        cache = self.base / "literal-search-cache"
+        root.mkdir()
+        rows = [
+            self._item(vid="a" * 16, rel="100%_x.mp4"),
+            self._item(vid="b" * 16, rel="100abcx.mp4"),
+        ]
+        self.assertTrue(save_catalog(cache, root, rows))
+
+        page, total = query_catalog_page(cache, search="100%", limit=10)
+        self.assertEqual(total, 1)
+        self.assertEqual([item["id"] for item in page], ["a" * 16])
+
+        page, total = query_catalog_page(cache, search="100_", limit=10)
+        self.assertEqual(total, 0)
+        self.assertEqual(page, [])
+
     def test_hydrate_warms_exact_indexed_facets_without_second_query(self) -> None:
         root = self.base / "warm-library"
         cache = self.base / "warm-cache"

@@ -486,10 +486,20 @@ atexit.register(shutdown)
 
 
 def step(name: str, detail: str = "") -> None:
+    """写一条启动步骤。英文名保留；旁插中文释义便于扫日志。"""
+    zh = ""
+    try:
+        from vg.diagnostics import zh_for_step
+
+        zh = zh_for_step(name)
+    except Exception:
+        zh = ""
+    # 形如：STEP ready 服务就绪: http://127.0.0.1:12345
+    label = f"{name} {zh}" if zh else name
     if detail:
-        write(f"STEP {name}: {detail}")
+        write(f"STEP {label}: {detail}")
     else:
-        write(f"STEP {name}")
+        write(f"STEP {label}")
 
 
 def commit_latest_pointer(mark_index: int | None = None) -> None:
