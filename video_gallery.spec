@@ -9,7 +9,6 @@ a = Analysis(
     binaries=[],
     datas=[
         ('templates', 'templates'),
-        ('vg', 'vg'),
     ],
     hiddenimports=[
         'waitress',
@@ -37,7 +36,7 @@ a = Analysis(
         'vg.disk_libs',
         'vg.search',
         'pypinyin',
-        'pypinyin.styles',
+        'pypinyin.style',
     ],
     hookspath=[],
     hooksconfig={},

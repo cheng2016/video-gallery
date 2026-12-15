@@ -2,12 +2,15 @@
 """每个缓存目录一份 SQLite 片库：视频列表 + 探测字段，行级 UPSERT。"""
 from __future__ import annotations
 
+import heapq
 import json
 import os
 import sqlite3
 import threading
 import time
+from contextlib import ExitStack, closing
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 
 from vg.config import VGDATA_DIR
@@ -344,6 +347,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     ):
         if name not in existing:
             conn.execute(f"ALTER TABLE videos ADD COLUMN {name} {sql_type}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_videos_mtime ON videos(mtime DESC, id)"
+    )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_videos_scope_mtime "
         "ON videos(category, folder, mtime DESC)"
@@ -683,8 +689,7 @@ _SORT_SQL = {
 _SQL_NOCASE_TRANSLATION = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
-def query_catalog_page(
-    cache: Path,
+def _page_filter(
     *,
     category: str = "",
     folder: str = "",
@@ -694,13 +699,7 @@ def query_catalog_page(
     genre: str = "",
     theme: str = "",
     background: str = "",
-    sort: str = "mtime_desc",
-    offset: int = 0,
-    limit: int = 60,
-) -> tuple[list[dict], int]:
-    """用 SQL 筛一页平铺列表，避免把整库 JSON 都解码出来。"""
-    if not catalog_exists(cache):
-        return [], 0
+) -> tuple[str, list[object]]:
     clauses: list[str] = []
     params: list[object] = []
     category_n = _norm_rel(category)
@@ -738,6 +737,31 @@ def query_catalog_page(
             clauses.append(f"{column} LIKE ?")
             params.append(f"%|{value}|%")
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    return where, params
+
+
+def query_catalog_page(
+    cache: Path,
+    *,
+    category: str = "",
+    folder: str = "",
+    include_descendants: bool = True,
+    ext: str = "",
+    search: str = "",
+    genre: str = "",
+    theme: str = "",
+    background: str = "",
+    sort: str = "mtime_desc",
+    offset: int = 0,
+    limit: int = 60,
+) -> tuple[list[dict], int]:
+    """用 SQL 筛一页平铺列表，避免把整库 JSON 都解码出来。"""
+    if not catalog_exists(cache):
+        return [], 0
+    where, params = _page_filter(
+        category=category, folder=folder, include_descendants=include_descendants,
+        ext=ext, search=search, genre=genre, theme=theme, background=background,
+    )
     order = _SORT_SQL.get(sort, _SORT_SQL["mtime_desc"])
     page_params = [*params, max(1, min(int(limit), 10_000)), max(0, int(offset))]
     started = time.perf_counter()
@@ -785,8 +809,8 @@ def query_catalog_page(
                     count_ms=f"{count_ms:.1f}",
                     select_ms=f"{select_ms:.1f}",
                     decode_ms=f"{decode_ms:.1f}",
-                    category=category_n or "all",
-                    folder=folder_n,
+                    category=_norm_rel(category) or "all",
+                    folder=_norm_rel(folder),
                     search=bool(search),
                     sort=sort,
                 )
@@ -800,56 +824,104 @@ def query_catalog_page(
             return [], 0
 
 
+def _ordered_page_keys(cursor: sqlite3.Cursor, disk: int, sort: str, cache: Path):
+    """Match SQLite's NULL placement, ASCII NOCASE and ascending id tie-break."""
+    descending = sort.endswith("_desc")
+    try:
+        for vid, value in cursor:
+            if value is None:
+                yield (1 if descending else -1, 0, vid, disk)
+                continue
+            if sort == "name":
+                value = value.translate(_SQL_NOCASE_TRANSLATION)
+            elif descending:
+                value = -value
+            yield (0, value, vid, disk)
+    except sqlite3.Error as exc:
+        # A removable drive may go offline after execute(), while fetching.
+        from vg.diagnostics import error
+
+        error("sqlite_query_page_failed", exc, cache=cache)
+
+
 def query_catalogs_page(
     caches: list[Path],
     **kwargs,
 ) -> tuple[list[dict], int]:
-    """把多盘各自的有界 SQL 页合并成一页。
+    """多盘按排序列与 ID 归并，仅为当前页读取并解析 JSON。"""
+    from vg.diagnostics import error, perf
 
-    每盘只取 offset+limit 条前缀再归并；并列键的次序必须和 SQLite 一致，否则会错页。
-    """
     offset = max(0, int(kwargs.pop("offset", 0) or 0))
     limit = max(1, min(int(kwargs.pop("limit", 60) or 60), 200))
-    sort = str(kwargs.get("sort") or "mtime_desc")
-    candidates: list[dict] = []
+    sort = str(kwargs.pop("sort", "mtime_desc"))
+    if sort not in _SORT_SQL:
+        sort = "mtime_desc"
+    order = _SORT_SQL[sort]
+    field = order.split()[0]
+    where, params = _page_filter(**kwargs)
     total = 0
     started = time.perf_counter()
     per_cache: list[str] = []
-    for cache in caches:
-        cache_started = time.perf_counter()
-        rows, count = query_catalog_page(
-            cache,
-            offset=0,
-            limit=offset + limit,
-            **kwargs,
-        )
-        candidates.extend(rows)
-        total += count
-        per_cache.append(
-            f"{cache.name}:rows={len(rows)},total={count},"
-            f"ms={(time.perf_counter() - cache_started) * 1000.0:.1f}"
-        )
+    sources = []
+    with ExitStack() as stack:
+        # One read snapshot per disk keeps the count, ordered IDs and details
+        # consistent across concurrent WAL writes. Never hold two Python locks.
+        for cache in caches:
+            if not catalog_exists(cache):
+                continue
+            cache_started = time.perf_counter()
+            try:
+                with _db_guard(cache, "sqlite_query_page"):
+                    conn = stack.enter_context(closing(_connect(cache)))
+                    conn.execute("BEGIN")
+                    count = conn.execute(f"SELECT COUNT(*) FROM videos{where}", params).fetchone()[0]
+                if count:
+                    sources.append((cache, conn, count))
+                    total += count
+                per_cache.append(
+                    f"{cache.name}:total={count},ms={(time.perf_counter() - cache_started) * 1000.0:.1f}"
+                )
+            except sqlite3.Error as exc:
+                error("sqlite_query_page_failed", exc, cache=cache)
+        if offset >= total:
+            return [], total
 
-    # 每盘只取了前缀。并列键的次序必须和 SQLite 一致，跨盘归并才不会错页。
-    if sort == "name":
-        key = lambda item: (
-            str(item.get("name") or Path(item.get("filename") or "").stem).translate(_SQL_NOCASE_TRANSLATION),
-            item.get("id") or "",
-        )
-    else:
-        field, direction = (sort if sort in _SORT_SQL else "mtime_desc").split("_")
-        sign = -1 if direction == "desc" else 1
-        cast = int if field == "size" else float
-        key = lambda item: (sign * cast(item.get(field) or 0), item.get("id") or "")
-    candidates.sort(key=key)
-    page = candidates[offset: offset + limit]
-    from vg.diagnostics import perf
+        streams = []
+        for disk, (cache, conn, count) in enumerate(sources):
+            try:
+                cursor = conn.execute(
+                    f"SELECT id, {field} FROM videos{where} ORDER BY {order} LIMIT ?",
+                    [*params, min(count, offset + limit)],
+                )
+                streams.append(_ordered_page_keys(cursor, disk, sort, cache))
+            except sqlite3.Error as exc:
+                error("sqlite_query_page_failed", exc, cache=cache)
+                total -= count
 
+        selected: dict[int, dict[str, int]] = {}
+        keys = islice(heapq.merge(*streams), offset, offset + limit)
+        for position, (_, _, vid, disk) in enumerate(keys):
+            selected.setdefault(disk, {})[vid] = position
+
+        by_position = [None] * limit
+        for disk, positions in selected.items():
+            cache, conn, _ = sources[disk]
+            try:
+                root_s = (_meta_get(conn, "root") or "").strip()
+                for row in _existing_rows(conn, "SELECT id, data FROM videos WHERE id", set(positions)):
+                    item = _decode_row(row)
+                    if item:
+                        if root_s and not item.get("root"):
+                            item["root"] = root_s
+                        by_position[positions[row["id"]]] = item
+            except sqlite3.Error as exc:
+                error("sqlite_query_page_failed", exc, cache=cache)
+    page = [item for item in by_position if item is not None]
     perf(
         "sqlite_multi_page_merge",
         (time.perf_counter() - started) * 1000.0,
         caches=len(caches),
-        candidates=len(candidates),
+        candidates=min(total, offset + limit),
         rows=len(page),
         total_rows=total,
         offset=offset,
@@ -1112,6 +1184,22 @@ def catalog_folder_has_child_folders(cache: Path, folder: str) -> bool:
     return bool(row)
 
 
+def subfolders_from_counts(folders: dict[str, int], prefix: str) -> list[dict]:
+    """Count immediate children once per distinct folder, including its descendants."""
+    start = prefix + "/" if prefix else ""
+    counts: dict[str, int] = {}
+    for path, count in folders.items():
+        if not path.startswith(start):
+            continue
+        child = path[len(start):].partition("/")[0]
+        if child:
+            counts[child] = counts.get(child, 0) + count
+    return [
+        {"id": start + name, "name": name, "count": count}
+        for name, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+    ]
+
+
 def facets_from_rows(
     rows: list[dict],
     *,
@@ -1119,63 +1207,49 @@ def facets_from_rows(
     folder: str = "",
     include_descendants: bool = True,
     ext: str = "",
+    include_other_types: bool = False,
 ) -> dict:
-    """Build one facet payload from already-loaded rows (no extra SQLite)."""
-    category_n = _norm_rel(category)
+    """Count the three tag axes, folders and available formats in one pass."""
     folder_n = _norm_rel(folder)
-    ext_n = ""
-    if ext:
-        ext_n = ext if str(ext).startswith(".") else "." + str(ext)
-        ext_n = ext_n.lower()
+    prefix = folder_n + "/"
+    ext_n = str(ext or "").lower()
+    if ext_n and not ext_n.startswith("."):
+        ext_n = "." + ext_n
 
-    scoped: list[dict] = []
+    type_counts: dict[str, int] = {}
+    folder_counts: dict[str, int] = {}
+    tag_counts = {column: {} for column in ("genres_text", "themes_text", "backgrounds_text")}
     for row in rows:
-        folder_value = row.get("folder") or ""
-        if folder_n:
-            if include_descendants:
-                if folder_value != folder_n and not folder_value.startswith(folder_n + "/"):
-                    continue
-            elif folder_value != folder_n:
-                continue
-        if ext_n and row.get("ext") != ext_n:
+        path = row.get("folder") or ""
+        if folder_n and path != folder_n and not (include_descendants and path.startswith(prefix)):
             continue
-        scoped.append(row)
-
-    def count_tokens(key: str) -> list[dict]:
-        counts: dict[str, int] = {}
-        for row in scoped:
-            for value in str(row.get(key) or "").strip("|").split("|"):
+        ext_value = row.get("ext") or ""
+        matches = not ext_n or ext_value == ext_n
+        # The format picker stays switchable while the other facets follow ext.
+        if ext_value and (matches or include_other_types):
+            key = str(ext_value).strip().lower()
+            if key:
+                type_counts[key] = type_counts.get(key, 0) + 1
+        if not matches:
+            continue
+        folder_counts[path] = folder_counts.get(path, 0) + 1
+        for column, counts in tag_counts.items():
+            tokens = row.get(column)
+            if not tokens or tokens == "||":
+                continue
+            for value in str(tokens).strip("|").split("|"):
                 if value:
                     counts[value] = counts.get(value, 0) + 1
-        return [
+
+    result = {
+        column.removesuffix("_text"): [
             {"id": value, "name": value, "count": count}
             for value, count in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
         ]
-
-    prefix = folder_n or category_n
-    sub_counts: dict[str, int] = {}
-    for row in scoped:
-        value = row.get("folder") or ""
-        if prefix:
-            if value == prefix or not value.startswith(prefix + "/"):
-                continue
-            rest = value[len(prefix) + 1 :]
-        else:
-            rest = value
-        child = rest.split("/", 1)[0] if rest else ""
-        if child:
-            full = f"{prefix}/{child}" if prefix else child
-            sub_counts[full] = sub_counts.get(full, 0) + 1
-    subfolders = [
-        {"id": path, "name": path.rsplit("/", 1)[-1], "count": count}
-        for path, count in sorted(sub_counts.items(), key=lambda pair: (-pair[1], pair[0]))
-    ]
-    type_counts: dict[str, int] = {}
-    for row in scoped:
-        ext_value = str(row.get("ext") or "").strip().lower()
-        if ext_value:
-            type_counts[ext_value] = type_counts.get(ext_value, 0) + 1
-    types = [
+        for column, counts in tag_counts.items()
+    }
+    result["subfolders"] = subfolders_from_counts(folder_counts, folder_n or _norm_rel(category))
+    result["types"] = [
         {
             "id": ext_value,
             "ext": ext_value,
@@ -1185,13 +1259,7 @@ def facets_from_rows(
         }
         for ext_value, count in sorted(type_counts.items(), key=lambda pair: (-pair[1], pair[0]))
     ]
-    return {
-        "genres": count_tokens("genres_text"),
-        "themes": count_tokens("themes_text"),
-        "backgrounds": count_tokens("backgrounds_text"),
-        "subfolders": subfolders,
-        "types": types,
-    }
+    return result
 
 
 def query_catalog_facets(
@@ -1237,6 +1305,16 @@ def checkpoint_catalog(cache: Path, *, truncate: bool = True) -> bool:
 
             error("sqlite_checkpoint_failed", exc, cache=cache)
             return False
+
+
+_INSERT_VIDEO = """
+    INSERT INTO videos(
+        id, rel, file_sig, name_key, size,
+        root, category, folder, ext, mtime, duration, kind, name, search_text,
+        genres_text, themes_text, backgrounds_text, data, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
 
 
 def save_catalog(
@@ -1298,52 +1376,39 @@ def save_catalog(
                 db_started = time.monotonic()
                 # 扫描开拍之后才提交的探测/封面结果要留下来。
                 # 全量替换会先 DELETE 再 INSERT；签名仍相同的旧行，把这些字段抄回新行。
-                previous: dict[str, dict] = {}
-                for row in conn.execute("SELECT id, data FROM videos").fetchall():
-                    old = _decode_row(row)
-                    if old is not None:
-                        previous[row["id"]] = old
+                # Decode and release old rows lazily. Never retain a second
+                # full set of serialized inserts alongside the source videos.
+                previous = {row["id"]: row for row in conn.execute("SELECT id, data FROM videos")}
                 conn.execute("DELETE FROM videos")
-                for raw in videos:
-                    if not isinstance(raw, dict) or not raw.get("id"):
-                        continue
-                    item = serialize_video_item(raw, root=root_s, cache=cache)
-                    vid = (item.get("id") or "").strip()
-                    if not vid:
-                        continue
-                    old = previous.get(vid)
-                    signature_item = raw if raw.get("_lib_root") or raw.get("root") else item
-                    if old is not None and media_item_signature(old) == media_item_signature(signature_item):
-                        for field in (*PROBE_RESULT_FIELDS, *THUMB_RESULT_FIELDS):
-                            if field in old:
-                                raw[field] = old[field]
-                                item[field] = old[field]
-                            else:
-                                raw.pop(field, None)
-                                item.pop(field, None)
-                    rel = _norm_rel(item.get("rel"))
-                    query_values = _query_columns(item, root_s)
-                    conn.execute(
-                        """
-                        INSERT INTO videos(
-                            id, rel, file_sig, name_key, size,
-                            root, category, folder, ext, mtime, duration, kind, name, search_text,
-                            genres_text, themes_text, backgrounds_text,
-                            data, updated_at
+
+                def insert_rows():
+                    for raw in videos:
+                        if not isinstance(raw, dict) or not raw.get("id"):
+                            continue
+                        item = serialize_video_item(raw, root=root_s, cache=cache)
+                        vid = (item.get("id") or "").strip()
+                        if not vid:
+                            continue
+                        old_row = previous.pop(vid, None)
+                        old = _decode_row(old_row) if old_row is not None else None
+                        signature_item = raw if raw.get("_lib_root") or raw.get("root") else item
+                        if old is not None and media_item_signature(old) == media_item_signature(signature_item):
+                            for field in (*PROBE_RESULT_FIELDS, *THUMB_RESULT_FIELDS):
+                                if field in old:
+                                    raw[field] = old[field]
+                                    item[field] = old[field]
+                                else:
+                                    raw.pop(field, None)
+                                    item.pop(field, None)
+                        rel = _norm_rel(item.get("rel"))
+                        query_values = _query_columns(item, root_s)
+                        yield (
+                            vid, rel, str(item.get("file_sig") or "") or None,
+                            _name_key_for(item) or None, _size_of(item), *query_values,
+                            json.dumps(item, ensure_ascii=False, separators=(",", ":")), now,
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            vid,
-                            rel,
-                            str(item.get("file_sig") or "") or None,
-                            _name_key_for(item) or None,
-                            _size_of(item),
-                            *query_values,
-                            json.dumps(item, ensure_ascii=False, separators=(",", ":")),
-                            now,
-                        ),
-                    )
+
+                conn.executemany(_INSERT_VIDEO, insert_rows())
                 _meta_set(conn, "schema_ver", str(INDEX_SCHEMA_VERSION))
                 _meta_set(conn, "catalog_schema", str(CATALOG_DB_SCHEMA))
                 _meta_set(conn, "root", root_s)
@@ -1389,6 +1454,27 @@ def save_catalog(
             return False
 
 
+def _write_batches(items: list[dict], root_s: str, cache: Path):
+    """Bound temporary copies and support older SQLite builds limited to 999 parameters."""
+    for start in range(0, len(items), 900):
+        batch = []
+        for raw in items[start:start + 900]:
+            if not isinstance(raw, dict) or not raw.get("id"):
+                continue
+            item = serialize_video_item(raw, root=root_s, cache=cache)
+            source_id = (item.get("id") or "").strip()
+            if source_id:
+                batch.append((raw, item, source_id))
+        if batch:
+            yield batch
+
+
+def _existing_rows(conn: sqlite3.Connection, query: str, values: set[str]):
+    if values:
+        placeholders = ",".join("?" for _ in values)
+        yield from conn.execute(f"{query} IN ({placeholders})", tuple(values))
+
+
 def patch_catalog_video_fields(
     cache: Path,
     root: Path | str,
@@ -1422,66 +1508,65 @@ def patch_catalog_video_fields(
                 if stored_root and media_item_signature({"root": stored_root})[0] != media_item_signature({"root": root_s})[0]:
                     conn.execute("ROLLBACK")
                     return []
-                for raw in items:
-                    if not isinstance(raw, dict) or not raw.get("id"):
-                        continue
-                    signature_item = serialize_video_item(raw, root=root_s, cache=cache)
-                    source_id = str(signature_item.get("id") or "").strip()
-                    if not source_id:
-                        continue
-                    row = conn.execute(
-                        "SELECT data FROM videos WHERE id=?",
-                        (source_id,),
-                    ).fetchone()
-                    current = _decode_row(row) if row is not None else None
-                    if current is None:
-                        continue
-                    current_signature = dict(current, root=root_s, _lib_root=root_s)
-                    if media_item_signature(current_signature) != media_item_signature(signature_item):
-                        continue
-                    if not media_source_unchanged(raw):
-                        continue
-                    pending_s = raw.get("_thumb_pending_path")
-                    if pending_s and any(field in THUMB_RESULT_FIELDS for field in fields):
-                        pending = Path(pending_s)
-                        target_s = raw.get("_thumb_target_path")
-                        if pending.suffix.lower() != ".pending" or not target_s:
-                            raise ValueError("invalid pending thumbnail paths")
-                        target = Path(target_s)
-                        if target == pending:
-                            raise ValueError("pending thumbnail cannot be its own target")
+                for batch in _write_batches(items, root_s, cache):
+                    # Repeated patches to one id must see earlier updates.
+                    current_by_id = {
+                        row["id"]: _decode_row(row)
+                        for row in _existing_rows(
+                            conn, "SELECT id, data FROM videos WHERE id",
+                            {source_id for _, _, source_id in batch},
+                        )
+                    }
+                    for raw, signature_item, source_id in batch:
+                        current = current_by_id.get(source_id)
+                        if current is None:
+                            continue
+                        current_signature = dict(current, root=root_s, _lib_root=root_s)
+                        if media_item_signature(current_signature) != media_item_signature(signature_item):
+                            continue
                         if not media_source_unchanged(raw):
                             continue
-                        os.replace(pending, target)
-                        from vg.cache import thumb_cache_invalidate, thumb_version
+                        pending_s = raw.get("_thumb_pending_path")
+                        if pending_s and any(field in THUMB_RESULT_FIELDS for field in fields):
+                            pending = Path(pending_s)
+                            target_s = raw.get("_thumb_target_path")
+                            if pending.suffix.lower() != ".pending" or not target_s:
+                                raise ValueError("invalid pending thumbnail paths")
+                            target = Path(target_s)
+                            if target == pending:
+                                raise ValueError("pending thumbnail cannot be its own target")
+                            if not media_source_unchanged(raw):
+                                continue
+                            os.replace(pending, target)
+                            from vg.cache import thumb_cache_invalidate, thumb_version
 
-                        thumb_cache_invalidate(target.stem, target.parent)
-                        raw["thumb_v"] = thumb_version(target.parent, target.stem)
-                    row_changed = False
-                    for field in fields:
-                        if field in raw:
-                            if field not in current or current[field] != raw[field]:
-                                current[field] = raw[field]
+                            thumb_cache_invalidate(target.stem, target.parent)
+                            raw["thumb_v"] = thumb_version(target.parent, target.stem)
+                        row_changed = False
+                        for field in fields:
+                            if field in raw:
+                                if field not in current or current[field] != raw[field]:
+                                    current[field] = raw[field]
+                                    row_changed = True
+                            elif field in current:
+                                current.pop(field)
                                 row_changed = True
-                        elif field in current:
-                            current.pop(field)
-                            row_changed = True
-                    if row_changed:
-                        try:
-                            duration = float(current.get("duration") or 0)
-                        except (TypeError, ValueError):
-                            duration = 0.0
-                        conn.execute(
-                            "UPDATE videos SET data=?, duration=?, updated_at=? WHERE id=?",
-                            (
-                                json.dumps(current, ensure_ascii=False, separators=(",", ":")),
-                                duration,
-                                now,
-                                source_id,
-                            ),
-                        )
-                        changed += 1
-                    committed.append(raw)
+                        if row_changed:
+                            try:
+                                duration = float(current.get("duration") or 0)
+                            except (TypeError, ValueError):
+                                duration = 0.0
+                            conn.execute(
+                                "UPDATE videos SET data=?, duration=?, updated_at=? WHERE id=?",
+                                (
+                                    json.dumps(current, ensure_ascii=False, separators=(",", ":")),
+                                    duration,
+                                    now,
+                                    source_id,
+                                ),
+                            )
+                            changed += 1
+                        committed.append(raw)
                 conn.execute("COMMIT")
             except Exception:
                 try:
@@ -1558,76 +1643,54 @@ def upsert_catalog_videos(
                             STRUCTURE_MTIME_META_KEY,
                             f"{file_mt:.9f}",
                         )
-                for raw in items:
-                    if not isinstance(raw, dict) or not raw.get("id"):
-                        continue
-                    item = serialize_video_item(raw, root=root_s, cache=cache)
-                    source_id = (
-                        raw.get("_thumb_id") or item.get("id") or raw.get("id") or ""
-                    ).strip()
-                    rel = _norm_rel(item.get("rel") or raw.get("rel"))
-                    if not source_id:
-                        continue
-                    existing = conn.execute(
-                        "SELECT id FROM videos WHERE id=?",
-                        (source_id,),
-                    ).fetchone()
-                    if existing is None and rel:
-                        existing = conn.execute(
-                            "SELECT id FROM videos WHERE rel=? COLLATE NOCASE",
-                            (rel,),
-                        ).fetchone()
-                    payload = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-                    file_sig = str(item.get("file_sig") or "") or None
-                    name_key = _name_key_for(item) or None
-                    size = _size_of(item)
-                    query_values = _query_columns(item, root_s)
-                    if existing is not None:
-                        old_id = existing["id"]
-                        conn.execute(
-                            """
-                            UPDATE videos
-                            SET id=?, rel=?, file_sig=?, name_key=?, size=?,
-                                root=?, category=?, folder=?, ext=?, mtime=?, duration=?,
-                                kind=?, name=?, search_text=?, genres_text=?, themes_text=?,
-                                backgrounds_text=?, data=?, updated_at=?
-                            WHERE id=?
-                            """,
-                            (
-                                source_id,
-                                rel,
-                                file_sig,
-                                name_key,
-                                size,
-                                *query_values,
-                                payload,
-                                now,
-                                old_id,
-                            ),
+                for batch in _write_batches(items, root_s, cache):
+                    ids = {source_id for _, _, source_id in batch}
+                    by_id = dict(_existing_rows(conn, "SELECT id, rel FROM videos WHERE id", ids))
+                    # SQLite NOCASE folds ASCII only. Common metadata updates
+                    # match every id and need no fallback path lookup.
+                    by_rel = {}
+                    if len(by_id) < len(ids):
+                        rels = {_norm_rel(item.get("rel")) for _, item, _ in batch}
+                        rels.discard("")
+                        for row in _existing_rows(
+                            conn, "SELECT id, rel FROM videos WHERE rel COLLATE NOCASE", rels
+                        ):
+                            by_id[row["id"]] = row["rel"]
+                        by_rel = {rel.translate(_SQL_NOCASE_TRANSLATION): vid for vid, rel in by_id.items()}
+
+                    for _, item, source_id in batch:
+                        rel = _norm_rel(item.get("rel"))
+                        old_id = source_id if source_id in by_id else None
+                        if old_id is None and rel:
+                            old_id = by_rel.get(rel.translate(_SQL_NOCASE_TRANSLATION))
+                        if old_id is None and not allow_insert:
+                            continue
+                        payload = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                        values = (
+                            source_id, rel, str(item.get("file_sig") or "") or None,
+                            _name_key_for(item) or None, _size_of(item),
+                            *_query_columns(item, root_s),
+                            payload, now,
                         )
-                        changed += 1
-                    elif allow_insert:
-                        conn.execute(
-                            """
-                            INSERT INTO videos(
-                                id, rel, file_sig, name_key, size,
-                                root, category, folder, ext, mtime, duration, kind, name, search_text,
-                                genres_text, themes_text, backgrounds_text,
-                                data, updated_at
+                        if old_id is not None:
+                            conn.execute(
+                                """
+                                UPDATE videos
+                                SET id=?, rel=?, file_sig=?, name_key=?, size=?,
+                                    root=?, category=?, folder=?, ext=?, mtime=?, duration=?,
+                                    kind=?, name=?, search_text=?, genres_text=?, themes_text=?,
+                                    backgrounds_text=?, data=?, updated_at=?
+                                WHERE id=?
+                                """,
+                                (*values, old_id),
                             )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                source_id,
-                                rel,
-                                file_sig,
-                                name_key,
-                                size,
-                                *query_values,
-                                payload,
-                                now,
-                            ),
-                        )
+                            old_rel = by_id.pop(old_id)
+                            by_rel.pop(old_rel.translate(_SQL_NOCASE_TRANSLATION), None)
+                        else:
+                            conn.execute(_INSERT_VIDEO, values)
+                        by_id[source_id] = rel
+                        if rel:
+                            by_rel[rel.translate(_SQL_NOCASE_TRANSLATION)] = source_id
                         changed += 1
                 if changed:
                     _meta_set(conn, "updated", datetime.now().isoformat())

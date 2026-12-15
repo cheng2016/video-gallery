@@ -56,16 +56,17 @@ def _genre_words() -> set[str]:
 def pinyin_blob(text: str) -> str:
     """全拼 + 首字母，便于「xingji」或「xj」搜「星际」。"""
     text = (text or "").strip()
-    if not text:
+    if not text or text.isascii():
         return ""
     try:
         from pypinyin import Style, lazy_pinyin
     except ImportError:
         return ""
     try:
-        full = "".join(lazy_pinyin(text, errors="ignore")).lower()
+        syllables = lazy_pinyin(text, errors="ignore")
+        full = "".join(syllables).lower()
         initials = "".join(lazy_pinyin(text, style=Style.FIRST_LETTER, errors="ignore")).lower()
-        spaced = " ".join(lazy_pinyin(text, errors="ignore")).lower()
+        spaced = " ".join(syllables).lower()
         return " ".join(x for x in (full, initials, spaced) if x)
     except Exception as e:
         log(f"[搜索] 拼音失败: {e}")

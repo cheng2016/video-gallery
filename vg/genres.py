@@ -16,42 +16,40 @@ from vg.config import GENRE_DEFS
 GENRES_VERSION = 1
 
 
+def _compile_genres():
+    for genre, keys in GENRE_DEFS:
+        words, phrases, patterns = set(), [], []
+        for key in keys:
+            if not key:
+                continue
+            key = key.lower() if key.isascii() else key
+            if not key.isascii() or " " in key:
+                phrases.append(key)
+            elif key.isalnum() or len(key) <= 3:
+                words.add(key)
+            else:
+                # Hyphenated terms such as sci-fi span more than one token.
+                patterns.append(re.compile(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])"))
+        yield genre, words, phrases, patterns
+
+
+_GENRE_RULES = tuple(_compile_genres())
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
 def detect_genres(rel: str, name: str = "") -> list[str]:
     """从相对路径、文件夹、文件名识别类型（可多选）。英文词要求整词匹配，避免误伤。"""
-    text_raw = f"{rel} {name}".replace("\\", "/")
-    text = text_raw.lower()
-    # 用非字母数字切开，便于英文整词匹配
-    tokens = set(re.findall(r"[a-z0-9]+", text))
-    hit: list[str] = []
-    for genre, keys in GENRE_DEFS:
-        for k in keys:
-            if not k:
-                continue
-            if k.isascii():
-                kl = k.lower()
-                if " " in kl:
-                    if kl in text:
-                        hit.append(genre)
-                        break
-                elif len(kl) <= 3:
-                    if kl in tokens:
-                        hit.append(genre)
-                        break
-                else:
-                    if kl in tokens or re.search(rf"(?<![a-z0-9]){re.escape(kl)}(?![a-z0-9])", text):
-                        hit.append(genre)
-                        break
-            else:
-                if k in text_raw:
-                    hit.append(genre)
-                    break
-    seen: set[str] = set()
-    out: list[str] = []
-    for g in hit:
-        if g not in seen:
-            seen.add(g)
-            out.append(g)
-    return out
+    text = f"{rel} {name}".replace("\\", "/").lower()
+    tokens = set(_WORD_RE.findall(text))
+    hit = []
+    for genre, words, phrases, patterns in _GENRE_RULES:
+        if (
+            not words.isdisjoint(tokens)
+            or any(key in text for key in phrases)
+            or (patterns and any(pattern.search(text) for pattern in patterns))
+        ):
+            hit.append(genre)
+    return hit
 
 
 def ensure_video_genres(v: dict) -> list[str]:

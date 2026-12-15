@@ -2,21 +2,20 @@
 """Flask 应用与 HTTP 路由（页面、列表、预览图、点播等）。"""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import mimetypes
+import os
 import re
 import secrets
-from collections import OrderedDict
-
-
-import os
 import subprocess
 import sys
 import threading
 import time
+from collections import Counter, OrderedDict
 from datetime import datetime
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 from urllib.parse import quote
 
@@ -114,7 +113,7 @@ from vg.scan import start_scan
 from vg.search import parse_search_query, video_matches_query
 from vg.series import collapse_to_series_cards, series_episodes
 from vg.state import STATE, catalog_writer_busy as is_catalog_writer_busy, video_query_cache_get, video_query_cache_put
-from vg.taxonomy import ensure_video_taxonomy, taxonomy_facets, taxonomy_facets_pair
+from vg.taxonomy import ensure_video_taxonomy, taxonomy_facets_pair
 from vg.thumb_jobs import (
     THUMB_PRIORITY_VISIBLE,
     note_frontend_activity,
@@ -153,7 +152,7 @@ from vg.diagnostics import (
 
 app = Flask(__name__, template_folder=str(APP_DIR / "templates"))
 _delete_lock = threading.RLock()
-_video_response_cache: OrderedDict[tuple, tuple[bytes, int, str]] = OrderedDict()
+_video_response_cache: OrderedDict[tuple, tuple[bytes, int, str, dict]] = OrderedDict()
 _video_response_cache_lock = threading.RLock()
 _VIDEO_RESPONSE_CACHE_MAX = 32
 _VIDEO_RESPONSE_CACHE_MAX_BYTES = 32 * 1024 * 1024
@@ -240,13 +239,12 @@ def _runtime_duplicate_fields_index() -> tuple[dict[str, dict[str, object]], int
         )
 
 
-def _apply_runtime_duplicate_fields(enriched: dict) -> bool:
+def _apply_runtime_duplicate_fields(enriched: dict, duplicate_index: dict) -> bool:
     """Overlay live ``dup*`` fields onto a row (SQL or by-id lookup).
 
     Returns True when the row is currently marked duplicate. Always writes an
     explicit ``dup`` boolean so soft-refresh clients can clear stale badges.
     """
-    duplicate_index, _, _ = _runtime_duplicate_fields_index()
     duplicate_fields = duplicate_index.get(video_identity(enriched))
     if duplicate_fields is None:
         duplicate_fields = duplicate_index.get(_video_location_identity(enriched))
@@ -288,9 +286,6 @@ def _stable_request_args() -> tuple:
 
 def _video_response_cache_key() -> tuple:
     """在同一代不可变片库里，标识一次分页查询。"""
-    existing = getattr(g, "_video_response_cache_key", None)
-    if existing is not None:
-        return existing
     try:
         _off = max(0, int(request.args.get("offset", 0) or 0))
     except ValueError:
@@ -322,11 +317,45 @@ def _cached_video_response(key: tuple):
         return value
 
 
+def _json_video_page(payload: dict) -> Response:
+    # Keep only the diagnostic counters alongside the serialized page.
+    g._video_page_counts = {
+        "res_offset": payload["offset"],
+        "res_count": payload["count"],
+        "res_rows": len(payload["videos"]),
+        "res_types_len": len(payload["types"]),
+        "res_genres_len": len(payload["genres"]),
+        "res_subfolders_len": len(payload["subfolders"]),
+    }
+    return jsonify(payload)
+
+
+def _log_cached_page(counts: dict, *, hit: bool, size: int) -> None:
+    offset, limit = g._video_response_cache_key[-2:]
+    offset_match = counts["res_offset"] == offset
+    zero_types_ok = offset != 0 or counts["res_count"] == 0 or counts["res_types_len"] > 0
+    mismatch = not offset_match or not zero_types_ok
+    diagnostic_emit(
+        "WARN" if mismatch else "INFO",
+        "api_videos_response_cache_hit_detail" if hit else "api_videos_response_cache_write_detail",
+        force=mismatch or (not hit and (offset == 0 or limit >= 60)),
+        request_id=getattr(g, "_diag_request_id", ""),
+        offset=offset,
+        limit=limit,
+        **counts,
+        offset_match=offset_match,
+        zero_types_ok=zero_types_ok,
+        cached_body_bytes=size,
+        cache_entries=len(_video_response_cache),
+        cache_bytes_total=_video_response_cache_bytes,
+    )
+
+
 def _store_video_response(key: tuple, response: Response) -> None:
     global _video_response_cache_bytes
-    if response.status_code != 200:
+    if response.status_code != 200 or not hasattr(g, "_video_page_counts"):
         return
-    value = (response.get_data(), response.status_code, response.mimetype)
+    value = (response.get_data(), response.status_code, response.mimetype, g._video_page_counts)
     size = len(value[0])
     if size > _VIDEO_RESPONSE_CACHE_MAX_BYTES // 2:
         diagnostic_emit(
@@ -338,12 +367,6 @@ def _store_video_response(key: tuple, response: Response) -> None:
             limit=_VIDEO_RESPONSE_CACHE_MAX_BYTES // 2,
         )
         return
-    _off = getattr(g, "_video_response_cache_off", None)
-    _lim = getattr(g, "_video_response_cache_lim", None)
-    try:
-        sample = json.loads(value[0]) if value[0] else {}
-    except Exception:
-        sample = {}
     with diagnostic_timed_lock(
         _video_response_cache_lock,
         "video_response_cache_write",
@@ -362,41 +385,7 @@ def _store_video_response(key: tuple, response: Response) -> None:
         ):
             _, removed = _video_response_cache.popitem(last=False)
             _video_response_cache_bytes -= len(removed[0])
-    # 每次新写入都留痕：方便下次排查「响应缓存返回了错误内容」时直接对比
-    # key 里的 offset/limit 与实际响应体是否一致、以及 facets 数量是否合理。
-    # offset=0 首屏写入强制打日志；offset>0 的翻页写入通常 types_len=0，
-    # 为避免刷屏仅 force=False；任何 mismatch 都升 WARN。
-    res_offset = sample.get("offset")
-    res_types_len = (
-        len(sample.get("types") or [])
-        if isinstance(sample.get("types"), list)
-        else -1
-    )
-    mismatch = (
-        (res_offset is not None and res_offset != _off)
-        or (_off == 0 and res_types_len == 0)
-    )
-    emit_force = bool(mismatch or _off == 0 or _lim >= 60)
-    emit_level = "WARN" if mismatch else "INFO"
-    diagnostic_emit(
-        emit_level,
-        "api_videos_response_cache_write_detail",
-        force=emit_force,
-        request_id=getattr(g, "_diag_request_id", ""),
-        offset=_off,
-        limit=_lim,
-        res_offset=res_offset,
-        res_rows=len(sample.get("videos") or []) if isinstance(sample.get("videos"), list) else -1,
-        res_count=sample.get("count"),
-        res_types_len=res_types_len,
-        res_genres_len=len(sample.get("genres") or []) if isinstance(sample.get("genres"), list) else -1,
-        res_subfolders_len=len(sample.get("subfolders") or []) if isinstance(sample.get("subfolders"), list) else -1,
-        offset_match=(res_offset is None or res_offset == _off),
-        zero_types_ok=(not _off == 0 or res_types_len > 0),
-        cached_body_bytes=size,
-        cache_entries=len(_video_response_cache),
-        cache_bytes_total=_video_response_cache_bytes,
-    )
+    _log_cached_page(g._video_page_counts, hit=False, size=size)
 
 
 def invalidate_response_caches() -> None:
@@ -725,33 +714,10 @@ def _serve_cached_videos_response():
     if not hasattr(g, "_diag_started"):
         g._diag_started = time.perf_counter()
         g._diag_request_id = diagnostic_request_id()
-    # 这个钩子若直接返回响应，后面的 before_request 就不会再跑。
-    try:
-        _off = max(0, int(request.args.get("offset", 0) or 0))
-    except ValueError:
-        _off = 0
-    try:
-        _lim_raw = request.args.get("limit", 60) or 60
-        _lim = max(1, min(200, int(_lim_raw)))
-    except ValueError:
-        _lim = 60
-    note_frontend_activity(
-        0.45,
-        source=f"api_videos_cache_hook:offset={_off}",
-    )
-    key = (
-        int(STATE.get("lib_gen") or 0),
-        id(STATE.get("videos")),
-        _stable_request_args(),
-        # 分页参数必须单独入 key；否则 loadMore offset=20 的结果（facets/genres/types 空）
-        # 会覆盖 offset=0 首屏缓存，下次 polling refresh 命中后把筛选栏清空，
-        # 视觉上就是「滑动一会儿标签突然变了/没了」。
-        _off,
-        _lim,
-    )
+    key = _video_response_cache_key()
     g._video_response_cache_key = key
-    g._video_response_cache_off = _off
-    g._video_response_cache_lim = _lim
+    _off, _lim = key[-2:]
+    note_frontend_activity(0.45, source=f"api_videos_cache_hook:offset={_off}")
     cached = _cached_video_response(key)
     if cached is None:
         diagnostic_aggregate("api_videos_response_cache_miss")
@@ -769,38 +735,9 @@ def _serve_cached_videos_response():
         offset=_off,
         limit=_lim,
     )
-    body, status, mimetype = cached
-    try:
-        sample = json.loads(body) if body else {}
-    except Exception:
-        sample = {}
-    res_offset = sample.get("offset")
-    res_types_len = (
-        len(sample.get("types") or [])
-        if isinstance(sample.get("types"), list)
-        else -1
-    )
-    mismatch = (
-        (res_offset is not None and res_offset != _off)
-        or (_off == 0 and res_types_len == 0)
-    )
-    diagnostic_emit(
-        "WARN" if mismatch else "INFO",
-        "api_videos_response_cache_hit_detail",
-        force=mismatch,
-        request_id=getattr(g, "_diag_request_id", ""),
-        offset=_off,
-        limit=_lim,
-        res_offset=res_offset,
-        res_rows=len(sample.get("videos") or []) if isinstance(sample.get("videos"), list) else -1,
-        res_count=sample.get("count"),
-        res_types_len=res_types_len,
-        res_genres_len=len(sample.get("genres") or []) if isinstance(sample.get("genres"), list) else -1,
-        res_subfolders_len=len(sample.get("subfolders") or []) if isinstance(sample.get("subfolders"), list) else -1,
-        offset_match=(res_offset is None or res_offset == _off),
-        zero_types_ok=(not _off == 0 or res_types_len > 0),
-        cached_body_bytes=len(body),
-    )
+    g._video_response_cache_hit = True
+    body, status, mimetype, counts = cached
+    _log_cached_page(counts, hit=True, size=len(body))
     return Response(body, status=status, mimetype=mimetype)
 
 
@@ -990,9 +927,30 @@ def _api_cache_policy(resp):
 
 @app.after_request
 def _cache_videos_response(resp):
-    if request.method == "GET" and request.path == "/api/videos":
-        _store_video_response(_video_response_cache_key(), resp)
+    key = getattr(g, "_video_response_cache_key", None)
+    if key is not None and not getattr(g, "_video_response_cache_hit", False):
+        _store_video_response(key, resp)
     return resp
+
+
+@lru_cache(maxsize=1)
+def _index_template(path: Path, mtime_ns: int, size: int) -> tuple[bytes, bytes]:
+    """Read and encode the static page once per template revision."""
+    html = path.read_text(encoding="utf-8").encode("utf-8")
+    prefix, marker, tail = html.partition(b"</head>")
+    return (prefix, marker + tail) if marker else (b"", html)
+
+
+@lru_cache(maxsize=2)
+def _index_body(revision: tuple[Path, int, int], boot: bytes, use_gzip: bool) -> tuple[bytes, bool, int]:
+    """Reuse compression only while the entire injected startup state matches."""
+    prefix, suffix = _index_template(*revision)
+    raw = prefix + boot + suffix
+    if use_gzip and len(raw) >= 1024:
+        compressed = gzip.compress(raw, compresslevel=6, mtime=0)
+        if len(compressed) < len(raw):
+            return compressed, True, len(raw)
+    return raw, False, len(raw)
 
 
 @app.route("/")
@@ -1007,9 +965,9 @@ def index():
         stage_ms[stage] = round((time.perf_counter() - started) * 1000.0, 1)
 
     t0 = time.perf_counter()
-    html_path = APP_DIR / "templates" / "index.html"
-    html = html_path.read_text(encoding="utf-8")
-    html_size = len(html)
+    path = APP_DIR / "templates" / "index.html"
+    stat = path.stat()
+    revision = (path, stat.st_mtime_ns, stat.st_size)
     _mark("read_html", t0)
 
     drives_n = 0
@@ -1048,11 +1006,11 @@ def index():
             **{f"ms_{k}": v for k, v in stage_ms.items()},
         )
         payload = '{"drives":[],"current":"","scanning":false}'
-    boot = f"<script>window.__BOOT_DRIVES__ = {payload};</script>"
-    if "</head>" in html:
-        html = html.replace("</head>", boot + "\n</head>", 1)
-    else:
-        html = boot + html
+    boot = f"<script>window.__BOOT_DRIVES__ = {payload};</script>\n".encode("utf-8")
+    render_started = time.perf_counter()
+    use_gzip = request.accept_encodings.best_match(["gzip", "identity"]) == "gzip"
+    body, compressed, html_size = _index_body(revision, boot, use_gzip)
+    _mark("render_html", render_started)
     _page_serve_ms = (time.perf_counter() - page_served) * 1000.0
     log(
         f"[页面] index.html 已发送: {html_size} 字节, "
@@ -1069,7 +1027,10 @@ def index():
         drives=drives_n,
         **{f"ms_{k}": v for k, v in stage_ms.items()},
     )
-    resp = Response(html, mimetype="text/html; charset=utf-8")
+    resp = Response(body, mimetype="text/html")
+    if compressed:
+        resp.headers["Content-Encoding"] = "gzip"
+    resp.vary.add("Accept-Encoding")
     _set_request_cache_layer(
         "L3_template_html",
         cache="no_store",
@@ -1744,6 +1705,7 @@ def api_videos_by_ids():
     attach_ms = 0.0
     slowest_lookup_ms = 0.0
     slowest_lookup_id = ""
+    duplicate_index, _, _ = _runtime_duplicate_fields_index()
     for vid in ids[:100]:
         vid = str(vid or "")
         if not vid:
@@ -1766,7 +1728,7 @@ def api_videos_by_ids():
             missing.append(miss)
             continue
         enriched = dict(v)
-        if _apply_runtime_duplicate_fields(enriched):
+        if _apply_runtime_duplicate_fields(enriched, duplicate_index):
             matched_runtime_duplicate_rows += 1
         t_att = time.perf_counter()
         attach_thumb_meta(enriched)
@@ -1774,7 +1736,7 @@ def api_videos_by_ids():
         row = {
             k: enriched[k]
             for k in enriched
-            if k not in ("segments", "_q", "_lib_root", "_lib_cache", "_thumb_id")
+            if k not in ("segments", "_q", "_q_sig", "_lib_root", "_lib_cache", "_thumb_id")
         }
         # 给前端存盘符用
         if v.get("_lib_root"):
@@ -2017,46 +1979,35 @@ def _prepare_video_query(
     videos = filter_videos_by_scope(videos, category=category)
     scope_ms = (time.perf_counter() - scope_started) * 1000.0
 
-    cat_videos = videos
-    if ext or q_raw:
-        cat_videos = list(videos)
-        if ext:
-            ext_n = ext if ext.startswith(".") else "." + ext
-            cat_videos = [v for v in cat_videos if (v.get("ext") or "").lower() == ext_n]
-        if q_raw:
-            cat_videos = [
-                v for v in cat_videos
-                if video_matches_query(v, parsed, _video_search_text)
-            ]
-
-    subfolder_levels = _subfolder_levels(cat_videos, category, folder)
+    # Folder depth belongs to the whole category, even if the search hides
+    # all its children. Reuse one match pass for levels, formats and results.
+    prefix = folder.strip("/") + "/"
+    has_children = folder and not folder_all and any(
+        (v.get("folder") or "").strip("/").startswith(prefix) for v in videos
+    )
+    if q_raw:
+        videos = [v for v in videos if video_matches_query(v, parsed, _video_search_text)]
+    ext_n = "." + ext if ext and not ext.startswith(".") else ext
+    level_videos = videos
+    if ext_n and category and category != "__root__":
+        level_videos = [v for v in videos if (v.get("ext") or "").lower() == ext_n]
+    subfolder_levels = _subfolder_levels(level_videos, category, folder)
 
     folder_started = time.perf_counter()
     if folder:
-        has_children = bool(_subfolder_facets(videos, "", folder))
         videos = filter_videos_by_scope(
             videos,
             folder=folder,
-            include_descendants=not (has_children and not folder_all),
+            include_descendants=not has_children,
         )
     folder_ms = (time.perf_counter() - folder_started) * 1000.0
-    type_videos = list(videos)
-    if q_raw:
-        type_videos = [
-            v for v in type_videos
-            if video_matches_query(v, parsed, _video_search_text)
-        ]
-    scoped_types = _extension_facets(type_videos)
-    if ext:
-        ext_n = ext if ext.startswith(".") else "." + ext
+    scoped_types = _extension_facets(videos)
+    if ext_n:
         videos = [v for v in videos if (v.get("ext") or "").lower() == ext_n]
-    if q_raw:
-        videos = [v for v in videos if video_matches_query(v, parsed, _video_search_text)]
 
     taxonomy_started = time.perf_counter()
     scoped_genres = _genre_facets(videos)
-    scoped_themes = taxonomy_facets(videos, "themes")
-    scoped_backgrounds = taxonomy_facets(videos, "backgrounds")
+    scoped_themes, scoped_backgrounds = taxonomy_facets_pair(videos)
     scoped_subs = _subfolder_facets(videos, category, folder)
     taxonomy_ms = (time.perf_counter() - taxonomy_started) * 1000.0
 
@@ -2215,6 +2166,7 @@ def api_videos():
             merge_catalog_facets,
             query_catalog_page,
             query_catalogs_page,
+            subfolders_from_counts,
         )
 
         _caches_t0 = time.perf_counter()
@@ -2325,7 +2277,7 @@ def api_videos():
                 )
             sql_ms = (time.perf_counter() - sql_started) * 1000.0
             thumb_started = time.perf_counter()
-            _, runtime_video_count, runtime_duplicate_count = (
+            duplicate_index, runtime_video_count, runtime_duplicate_count = (
                 _runtime_duplicate_fields_index()
             )
             sql_runtime_field_rows = 0
@@ -2339,11 +2291,11 @@ def api_videos():
                     enriched["root"] = lib
                 if any(key in enriched for key in ("dup", "dup_n", "dup_reason")):
                     sql_runtime_field_rows += 1
-                if _apply_runtime_duplicate_fields(enriched):
+                if _apply_runtime_duplicate_fields(enriched, duplicate_index):
                     matched_runtime_duplicate_rows += 1
                 attach_thumb_meta(enriched)
                 excluded = {
-                    "_q", "_lib_root", "_lib_cache", "_folder_raw", "_thumb_id", "segments"
+                    "_q", "_q_sig", "_lib_root", "_lib_cache", "_folder_raw", "_thumb_id", "segments"
                 }
                 row = {key: enriched[key] for key in enriched if key not in excluded}
                 if not row.get("root"):
@@ -2352,60 +2304,28 @@ def api_videos():
                 slim.append(row)
             thumb_meta_ms = (time.perf_counter() - thumb_started) * 1000.0
             facet_started = time.perf_counter()
-            base_facet_ms = 0.0
-            type_facet_ms = 0.0
             if offset == 0:
-                def _merge_from_rows(*, folder_value: str, ext_value: str, descendants: bool) -> dict:
-                    try:
-                        built = [
-                            facets_from_rows(
-                                rows,
-                                category=category,
-                                folder=folder_value,
-                                include_descendants=descendants,
-                                ext=ext_value,
-                            )
-                            for rows in facet_rowsets
-                        ]
-                    except Exception as exc:
-                        diagnostic_error(
-                            "api_videos_facets_derive_failed",
-                            exc,
-                            request_id=getattr(g, "_diag_request_id", ""),
-                            category=category or "all",
-                            folder=folder_value,
-                            ext=ext_value,
-                            caches=len(sql_caches),
-                            loaded_rows=sum(len(rows) for rows in facet_rowsets),
+                try:
+                    built = [
+                        facets_from_rows(
+                            rows, category=category, folder=folder, ext=ext,
+                            include_descendants=include_descendants, include_other_types=True,
                         )
-                        raise
-                    if not built:
-                        return {
-                            "genres": [],
-                            "themes": [],
-                            "backgrounds": [],
-                            "subfolders": [],
-                            "types": [],
-                        }
-                    return built[0] if len(built) == 1 else merge_catalog_facets(built)
-
-                base_facet_started = time.perf_counter()
-                facets = _merge_from_rows(
-                    folder_value=folder,
-                    ext_value=ext,
-                    descendants=include_descendants,
-                )
-                base_facet_ms = (time.perf_counter() - base_facet_started) * 1000.0
-                # 格式选项必须按当前频道/子类统计，不能沿用整盘 types；
-                # 查询格式选项时刻意不带当前 ext，保证仍可切换到其它格式。
-                type_facet_started = time.perf_counter()
-                type_facets = _merge_from_rows(
-                    folder_value=folder,
-                    ext_value="",
-                    descendants=include_descendants,
-                )
-                facets["types"] = type_facets.get("types") or []
-                type_facet_ms = (time.perf_counter() - type_facet_started) * 1000.0
+                        for rows in facet_rowsets
+                    ]
+                    facets = built[0] if len(built) == 1 else merge_catalog_facets(built)
+                except Exception as exc:
+                    diagnostic_error(
+                        "api_videos_facets_derive_failed",
+                        exc,
+                        request_id=getattr(g, "_diag_request_id", ""),
+                        category=category or "all",
+                        folder=folder,
+                        ext=ext,
+                        caches=len(sql_caches),
+                        loaded_rows=sum(len(rows) for rows in facet_rowsets),
+                    )
+                    raise
             else:
                 facets = {"genres": [], "themes": [], "backgrounds": [], "subfolders": [], "types": []}
             facets_ms = (time.perf_counter() - facet_started) * 1000.0
@@ -2427,13 +2347,11 @@ def api_videos():
                         if part:
                             acc = f"{acc}/{part}"
                             prefixes.append(acc)
+                # Levels ignore the selected format and use only folder counts.
+                # Reuse them for every ancestor instead of recounting all tags.
+                folder_counts = Counter(row["folder"] for rows in facet_rowsets for row in rows)
                 for level_index, prefix in enumerate(prefixes):
-                    level_merged = _merge_from_rows(
-                        folder_value=prefix,
-                        ext_value="",
-                        descendants=True,
-                    )
-                    items = level_merged.get("subfolders") or []
+                    items = subfolders_from_counts(folder_counts, prefix)
                     if not items:
                         break
                     selected = ""
@@ -2480,7 +2398,7 @@ def api_videos():
                     )
             serialize_started = time.perf_counter()
             _log_video_page_coverage(slim, offset=offset, total=total, path="sql")
-            response = jsonify({
+            response = _json_video_page({
                 "videos": slim,
                 "count": total,
                 "raw_count": total,
@@ -2528,8 +2446,6 @@ def api_videos():
                 sql_runtime_field_rows=sql_runtime_field_rows,
                 matched_runtime_duplicate_rows=matched_runtime_duplicate_rows,
                 facets_ms=f"{facets_ms:.1f}",
-                base_facet_ms=f"{base_facet_ms:.1f}",
-                type_facet_ms=f"{type_facet_ms:.1f}",
                 level_facet_ms=f"{level_facet_ms:.1f}",
                 thumb_meta_ms=f"{thumb_meta_ms:.1f}",
                 serialize_ms=f"{serialize_ms:.1f}",
@@ -2630,7 +2546,7 @@ def api_videos():
     slim = []
     for v in page:
         if v.get("kind") == "series":
-            row = {k: v[k] for k in v if k not in ("_q", "_lib_root", "_lib_cache", "_folder_raw", "_thumb_id")}
+            row = {k: v[k] for k in v if k not in ("_q", "_q_sig", "_lib_root", "_lib_cache", "_folder_raw", "_thumb_id")}
             cover_id = v.get("cover_id") or ""
             if cover_id and not row.get("thumb_id"):
                 row["thumb_id"] = cover_id
@@ -2656,7 +2572,7 @@ def api_videos():
             continue
         enriched = dict(v)
         attach_thumb_meta(enriched)
-        excluded = {"_q", "_lib_root", "_lib_cache", "_folder_raw", "_thumb_id"}
+        excluded = {"_q", "_q_sig", "_lib_root", "_lib_cache", "_folder_raw", "_thumb_id"}
         if v.get("kind") == "ts_set" and v.get("segments"):
             excluded.add("segments")
         row = {k: enriched[k] for k in enriched if k not in excluded}
@@ -2689,7 +2605,7 @@ def api_videos():
     }
     serialize_started = time.perf_counter()
     _log_video_page_coverage(slim, offset=offset, total=total, path="memory")
-    response = jsonify(payload)
+    response = _json_video_page(payload)
     serialize_ms = (time.perf_counter() - serialize_started) * 1000.0
     total_ms = (time.perf_counter() - api_started) * 1000.0
 
@@ -3650,7 +3566,7 @@ def api_info(vid: str):
                 video_id=vid,
                 operation_id=getattr(g, "_diag_operation_id", ""),
             )
-    payload = {k: v for k, v in item.items() if k not in ("_q", "segments", "_lib_root", "_lib_cache")}
+    payload = {k: v for k, v in item.items() if k not in ("_q", "_q_sig", "segments", "_lib_root", "_lib_cache")}
     # 本地路径（供复制 / 系统播放器）
     local = _local_path_for_item(item)
     payload["path"] = str(local) if local else ""
@@ -3878,7 +3794,7 @@ def api_series(sid: str):
         return jsonify({"ok": False, "msg": "未找到合集"}), 404
     slim = []
     for v in items:
-        row = {k: v[k] for k in v if k not in ("segments", "_q")}
+        row = {k: v[k] for k in v if k not in ("segments", "_q", "_q_sig")}
         attach_thumb_meta(row)
         slim.append(row)
     title = items[0].get("series_title") or items[0].get("name") or ""

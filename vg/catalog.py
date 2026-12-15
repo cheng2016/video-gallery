@@ -12,7 +12,7 @@ from vg.duplicates import mark_duplicates
 from vg.genres import ensure_video_genres
 from vg.series import attach_series
 from vg.state import STATE, invalidate_query_caches
-from vg.taxonomy import ensure_video_taxonomy, taxonomy_facets
+from vg.taxonomy import ensure_video_taxonomy, taxonomy_facets_pair
 
 CATEGORY_PREFER_ORDER = (
     "电影",
@@ -46,12 +46,13 @@ def video_category(video: dict) -> str:
 
 def video_search_text(video: dict) -> str:
     """Return and cache the normalized search text for one video."""
-    signature = _search_cache_signature(video)
     cached = video.get("_q")
-    cached_signature = video.get("_q_sig")
-    if cached is not None and (cached_signature is None or cached_signature == signature):
-        video["_q_sig"] = signature
-        return cached
+    if cached is not None:
+        signature = _search_cache_signature(video)
+        cached_signature = video.get("_q_sig")
+        if cached_signature is None or cached_signature == signature:
+            video["_q_sig"] = signature
+            return cached
     from vg.search import build_search_text
 
     text = build_search_text(video)
@@ -104,6 +105,7 @@ def build_tree(root: Path, videos: list[dict], *, with_videos: bool = False) -> 
         "path": "",
         "children": {},
         "videos": [],
+        "count": 0,
     }
 
     for video in videos:
@@ -120,9 +122,12 @@ def build_tree(root: Path, videos: list[dict], *, with_videos: bool = False) -> 
                     "path": key,
                     "children": {},
                     "videos": [],
+                    "count": 0,
                 }
             node = node["children"][folder]
-        node["videos"].append(video if with_videos else 1)
+        node["count"] += 1
+        if with_videos:
+            node["videos"].append(video)
 
     def finalize(node: dict) -> dict:
         children = [
@@ -132,7 +137,7 @@ def build_tree(root: Path, videos: list[dict], *, with_videos: bool = False) -> 
                 key=lambda child: child["name"].lower(),
             )
         ]
-        count = len(node["videos"]) + sum(child["count"] for child in children)
+        count = node["count"] + sum(child["count"] for child in children)
         embedded = (
             sorted(node["videos"], key=lambda video: (video.get("name") or "").lower())
             if with_videos
@@ -183,6 +188,8 @@ def compute_catalog(videos: list[dict], *, heavy: bool = True) -> CatalogIndexes
         if thumb_id:
             by_thumb_id[thumb_id] = video
         ensure_video_taxonomy(video)
+        # Genre inference can invalidate _q. Finish it before building search text.
+        video_genres = ensure_video_genres(video)
         if isinstance(video.get("_q"), str):
             search_cache_hits += 1
         else:
@@ -193,7 +200,7 @@ def compute_catalog(videos: list[dict], *, heavy: bool = True) -> CatalogIndexes
         category_counts[category] = category_counts.get(category, 0) + 1
         ext = (video.get("ext") or "").lower() or "unknown"
         type_counts[ext] = type_counts.get(ext, 0) + 1
-        for genre in ensure_video_genres(video):
+        for genre in video_genres:
             genre_counts[genre] = genre_counts.get(genre, 0) + 1
     index_loop_ms = (time.perf_counter() - stage_started) * 1000.0
 
@@ -215,6 +222,7 @@ def compute_catalog(videos: list[dict], *, heavy: bool = True) -> CatalogIndexes
         )
         if count > 0
     ]
+    themes, backgrounds = taxonomy_facets_pair(videos)
     facets_build_ms = (time.perf_counter() - stage_started) * 1000.0
     try:
         from vg.diagnostics import perf
@@ -241,8 +249,8 @@ def compute_catalog(videos: list[dict], *, heavy: bool = True) -> CatalogIndexes
         "facets": {
             "types": types,
             "genres": genres,
-            "themes": taxonomy_facets(videos, "themes"),
-            "backgrounds": taxonomy_facets(videos, "backgrounds"),
+            "themes": themes,
+            "backgrounds": backgrounds,
             "categories": build_category_facets(category_counts),
             "count": len(videos),
         },

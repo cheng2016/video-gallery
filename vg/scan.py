@@ -112,27 +112,30 @@ def directory_walk_workers(cpus: int | None, *, top_dirs: int, background: bool)
     return max(1, logical - 2)
 
 
+def _listed_child_dirs(path: Path, skipped: list[str] | None = None) -> list[str]:
+    """Use directory-entry metadata to plan the walk without statting every file."""
+    kids = []
+    with os.scandir(path) as entries:
+        for entry in entries:
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                # Windows junctions can otherwise expand an entire second tree.
+                if should_skip_dir(entry.name) or _is_linkish_dir(Path(entry.path)):
+                    if skipped is not None:
+                        skipped.append(entry.name)
+                    continue
+                kids.append(entry.name)
+            except OSError:
+                continue
+    return kids
+
+
 def _scan_walk_child_dirs(path: Path) -> list[str]:
-    """扫描器真正会进入的直接子目录：跳过隐藏目录、跳过名单和链接。"""
     try:
-        names = os.listdir(path)
+        return _listed_child_dirs(path)
     except OSError:
         return []
-    kids: list[str] = []
-    for name in names:
-        if should_skip_dir(name):
-            continue
-        child = path / name
-        try:
-            # Windows 的 Users\All Users 是指向 ProgramData 的 junction。
-            # 展开会复制成千上万个目录，而且里面没有视频。
-            if child.is_symlink() or (hasattr(child, "is_junction") and child.is_junction()):
-                continue
-            if child.is_dir():
-                kids.append(name)
-        except OSError:
-            continue
-    return kids
 
 
 def _is_linkish_dir(path: Path) -> bool:
@@ -335,7 +338,9 @@ def expand_scan_walk_jobs(
         for i, job in enumerate(leaves):
             if int(job["depth"]) >= depth_fuse:
                 continue
-            kids = _scan_walk_child_dirs(job["path"])
+            if "kids" not in job:
+                job["kids"] = _scan_walk_child_dirs(job["path"])
+            kids = job["kids"]
             if len(kids) > len(best_kids):
                 best_kids = kids
                 best_i = i
@@ -779,10 +784,7 @@ def count_video_files_by_folder(
 
     top_kept: list[str] = []
     try:
-        top_names = sorted(os.listdir(root))
-        top_kept = [
-            n for n in top_names if (root / n).is_dir() and not should_skip_dir(n)
-        ]
+        top_kept = sorted(_listed_child_dirs(root))
     except OSError as err:
         on_walk_error(err if isinstance(err, OSError) else OSError(err))
 
@@ -833,19 +835,19 @@ def count_video_files_by_folder(
 
     def count_visit(dirpath: Path, filenames: list[str]) -> None:
         nonlocal directories, files_seen
+        try:
+            folder = folder_key(safe_rel(dirpath, root))
+        except (ValueError, OSError):
+            folder = None
+        n = 0
+        for name in filenames:
+            ext = Path(name).suffix.lower()
+            if ext in VIDEO_EXTS or ext in PLAYLIST_EXTS:
+                n += 1
         with stats_lock:
             directories += 1
             files_seen += len(filenames)
-            try:
-                folder = folder_key(safe_rel(Path(dirpath), root))
-            except (ValueError, OSError):
-                return
-            n = 0
-            for name in filenames:
-                ext = Path(name).suffix.lower()
-                if ext in VIDEO_EXTS or ext in PLAYLIST_EXTS:
-                    n += 1
-            if n:
+            if n and folder is not None:
                 counts[folder] = counts.get(folder, 0) + n
 
     def count_heartbeat(active: Path) -> None:
@@ -1439,26 +1441,6 @@ def _bg_count_then_maybe_scan(root: Path, do_thumbs: bool) -> None:
             except RuntimeError as exc:
                 error("background_catalog_validation_lock_release_failed", exc, root=root)
 
-def _load_old_video_map(cache: Path, root: Path) -> dict[str, dict]:
-    """从目录库建立 rel → 条目，供增量复用（TS 合集拆成段后不进 map，行走时重收）。"""
-    from vg.catalog_db import catalog_exists, load_catalog_by_rel, read_catalog_root
-
-    if not catalog_exists(cache):
-        log(f"[增量] 无目录库，无法复用: {cache}")
-        return {}
-    stored_root = read_catalog_root(cache)
-    if stored_root and not _same_root(stored_root, root):
-        log(f"[增量] 目录库根路径不匹配，跳过复用: stored={stored_root!r} root={root!r}")
-        return {}
-    try:
-        mapping = load_catalog_by_rel(cache, restore_search_cache=True)
-        if not mapping:
-            log(f"[增量] 目录库为空，无法复用: {cache}")
-        return mapping
-    except Exception as e:
-        log(f"[增量] 读取旧索引失败: {e}")
-        return {}
-
 
 def _probe_cache_still_valid(prev: dict, item: dict) -> bool:
     """True when prev's probe fields still describe this file.
@@ -1863,7 +1845,7 @@ def _fill_thumbs_background(
     return ok_n, fail_n
 
 
-def _load_index_videos(cache: Path, root: Path) -> list[dict]:
+def _load_index_videos(cache: Path, root: Path, *, restore_search_cache: bool = False) -> list[dict]:
     from vg.catalog_db import catalog_exists, load_catalog_videos, read_catalog_root
 
     if not catalog_exists(cache):
@@ -1872,7 +1854,7 @@ def _load_index_videos(cache: Path, root: Path) -> list[dict]:
     if stored_root and not _same_root(stored_root, root):
         return []
     try:
-        return [dict(v) for v in load_catalog_videos(cache, root) if isinstance(v, dict)]
+        return load_catalog_videos(cache, root, restore_search_cache=restore_search_cache)
     except Exception as e:
         log(f"[增量] 读取旧索引失败: {e}")
         return []
@@ -1984,18 +1966,22 @@ def scan_videos(
         STATE["cache_dir"] = cache
 
     t0 = time.perf_counter()
-    old_map = _load_old_video_map(cache, root) if incremental else {}
+    # One root-checked snapshot supplies the shrink guard, scan reuse, TS/HLS
+    # metadata and rows outside a targeted rescan. Never edit the snapshot.
+    previous_catalog_snapshot = _load_index_videos(cache, root, restore_search_cache=incremental)
+    previous_catalog_n = len(previous_catalog_snapshot)
+    old_map: dict[str, dict] = {}
+    old_by_id: dict[str, dict] = {}
+    if incremental:
+        for item in previous_catalog_snapshot:
+            vid = (item.get("id") or "").strip()
+            if vid:
+                old_by_id[vid] = item
+            rel = (item.get("rel") or "").replace("\\", "/").strip("/")
+            if rel and item.get("kind") != "ts_set":
+                old_map[rel] = item
     _load_map_ms = (time.perf_counter() - t0) * 1000.0
-    log(f"[计时] _load_old_video_map: {_load_map_ms:.1f}ms, 条目={len(old_map)}")
-    previous_catalog_n = len(old_map)
-    if previous_catalog_n <= 0:
-        try:
-            previous_catalog_n = len(_load_index_videos(cache, root))
-        except Exception:
-            previous_catalog_n = 0
-    previous_catalog_snapshot = (
-        _load_index_videos(cache, root) if previous_catalog_n > 0 else []
-    )
+    log(f"[计时] 读取旧片库: {_load_map_ms:.1f}ms, 条目={previous_catalog_n}, 可复用={len(old_map)}")
     excluded_benchmark_rows = sum(
         _is_benchmark_folder(item_folder_key(item)) for item in previous_catalog_snapshot
     )
@@ -2012,33 +1998,6 @@ def scan_videos(
             excluded_rows=excluded_benchmark_rows,
             previous_in_scope=shrink_baseline,
         )
-    old_by_id: dict[str, dict] = {}
-    if old_map:
-        log(f"[增量] 可复用旧条目 {len(old_map)} 个")
-        for item in old_map.values():
-            vid = (item.get("id") or "").strip()
-            if vid:
-                old_by_id[vid] = item
-    # 一并留下 load_catalog_by_rel 会跳过的 ts_set / m3u8 行。
-    if incremental:
-        try:
-            from vg.catalog_db import catalog_exists, load_catalog_videos
-
-            if catalog_exists(cache):
-                # 走目录仓库的受保护连接，不要在别的扫描可能正在刷同一缓存时直接开 SQLite。
-                # 直读可能看到建到一半的表结构，错误还会被宽泛的 except 吞掉。
-                for item in load_catalog_videos(cache, root):
-                    if not isinstance(item, dict):
-                        continue
-                    if item.get("kind") not in {"ts_set", "m3u8"}:
-                        continue
-                    vid = (item.get("id") or "").strip()
-                    if vid and vid not in old_by_id:
-                        old_by_id[vid] = item
-        except Exception as exc:
-            from vg.diagnostics import error
-
-            error("scan_catalog_special_rows_failed", exc, cache=cache, root=root)
     if burst_thumbs is None:
         burst_thumbs = not quiet
 
@@ -2157,8 +2116,9 @@ def scan_videos(
 
     def _note_top_level(dirpath: Path | str, *, video: bool = False) -> None:
         try:
-            rel_parts = Path(dirpath).resolve().relative_to(root.resolve()).parts
-        except Exception:
+            # These paths come from the walk. Diagnostics need the name only.
+            rel_parts = Path(dirpath).relative_to(root).parts
+        except ValueError:
             rel_parts = ()
         top = rel_parts[0] if rel_parts else "(root)"
         with walk_lock:
@@ -2172,9 +2132,9 @@ def scan_videos(
     top_kept: list[str] = []
     top_skipped: list[str] = []
     try:
-        top_names = sorted(os.listdir(root))
-        top_kept = [n for n in top_names if (root / n).is_dir() and not should_skip_dir(n)]
-        top_skipped = [n for n in top_names if (root / n).is_dir() and should_skip_dir(n)]
+        if target_folders is None:
+            top_kept = sorted(_listed_child_dirs(root, top_skipped))
+            top_skipped.sort()
         from vg.diagnostics import emit as _diag_emit
 
         _diag_emit(
@@ -2207,7 +2167,7 @@ def scan_videos(
         except (ValueError, OSError) as exc:
             count_scan("file_stat_failed", full, str(exc))
             return None
-        folder = folder_key(str(Path(rel).parent) if Path(rel).parent != Path(".") else "")
+        folder = folder_key(rel.rpartition("/")[0])
         with walk_lock:
             if count_folder and accumulate_counts:
                 walk_counts[folder] = walk_counts.get(folder, 0) + 1
@@ -2252,7 +2212,6 @@ def scan_videos(
             item["ext"] = ext
             if ext in PLAYLIST_EXTS:
                 item["kind"] = "m3u8"
-            ensure_video_genres(item)
             with walk_lock:
                 reused += 1
         else:
@@ -2332,9 +2291,9 @@ def scan_videos(
     dir_snap = None
     usn_hit = False
     if target_folders is not None:
-        prior_index = _load_index_videos(cache, root)
+        prior_index = previous_catalog_snapshot
         kept = [
-            v
+            dict(v)
             for v in prior_index
             if not _folder_hit_by_targets(item_folder_key(v), target_folders)
             and not _is_benchmark_folder(item_folder_key(v))

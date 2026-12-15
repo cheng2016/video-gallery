@@ -2221,7 +2221,6 @@
     </section>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js"></script>
   <!-- Early error catcher: runs in its own script block so it registers
        even if the main <script> below has a syntax error. -->
   <script>
@@ -3836,7 +3835,6 @@
       '<polygon points="210,100 210,170 280,135" fill="#4a5568"/></svg>'
     );
     const THUMB_CONCURRENCY = 8;
-    const thumbsLoaded = new Set();
     const thumbsGaveUp = new Set();
     // item_not_found during cold start / unscanned disk: stop hammering, but
     // remember the id so we can rearm when that owning root is catalog-ready.
@@ -3849,7 +3847,9 @@
     let thumbAwaitSweepTimer = 0;
     // Shared object URLs survive virtual-list card rebuilds so scrolling
     // "全部" (925+) does not re-fetch every thumb that just left the DOM.
+    const THUMB_CACHE_LIMIT = 256;
     const thumbObjectUrls = new Map();
+    const thumbRequests = new Map();
     const thumbWait = [];
     let thumbBusy = 0;
     let thumbObserver = null;
@@ -4071,23 +4071,38 @@
     }
 
     function rememberThumbObjectUrl(url, objUrl) {
-      if (!url || !objUrl) return;
-      const prev = thumbObjectUrls.get(url);
-      if (prev && prev !== objUrl) {
-        try { URL.revokeObjectURL(prev); } catch (_) {}
+      const entry = { src: objUrl, pending: 0 };
+      thumbObjectUrls.set(url, entry);
+      if (thumbObjectUrls.size > THUMB_CACHE_LIMIT) {
+        forgetThumbObjectUrl(thumbObjectUrls.keys().next().value);
       }
-      thumbObjectUrls.set(url, objUrl);
-      thumbsLoaded.add(url);
+      return entry;
     }
 
     function forgetThumbObjectUrl(url) {
-      if (!url) return;
-      const prev = thumbObjectUrls.get(url);
-      if (prev) {
-        try { URL.revokeObjectURL(prev); } catch (_) {}
-        thumbObjectUrls.delete(url);
-      }
-      thumbsLoaded.delete(url);
+      const entry = thumbObjectUrls.get(url);
+      if (!entry) return;
+      thumbObjectUrls.delete(url);
+      if (!entry.pending) URL.revokeObjectURL(entry.src);
+    }
+
+    function displayThumbObjectUrl(img, url, entry) {
+      // Map iteration order is LRU. Eviction never changes a displayed img.src.
+      thumbObjectUrls.delete(url);
+      thumbObjectUrls.set(url, entry);
+      // A blob URL can be shared by several cards. Keep it valid until the
+      // last pending image has loaded, even if evicted during that interval.
+      entry.pending++;
+      const settled = () => {
+        img.removeEventListener("load", settled);
+        img.removeEventListener("error", settled);
+        if (--entry.pending === 0 && thumbObjectUrls.get(url) !== entry) {
+          URL.revokeObjectURL(entry.src);
+        }
+      };
+      img.addEventListener("load", settled);
+      img.addEventListener("error", settled);
+      img.src = entry.src;
     }
 
     function applyThumbGaveUpDom(img) {
@@ -4107,7 +4122,7 @@
       if (!cached) return false;
       img.onerror = null;
       img.onload = null;
-      img.src = cached;
+      displayThumbObjectUrl(img, url, cached);
       img.dataset.thumbReady = "1";
       img.dataset.thumbExhausted = "";
       img.dataset.thumbAttempt = "0";
@@ -4191,20 +4206,13 @@
       const root = scope || document;
       const scroll = $("contentScroll");
       root.querySelectorAll("img[data-thumb-url]").forEach((img) => {
-        if (img.dataset.thumbReady === "1") return;
+        if (img.dataset.thumbReady === "1" || img.dataset.thumbLoading === "1") return;
         const url = img.dataset.thumbUrl;
         if (url && thumbPermanentlyFailed(url)) {
           applyThumbGaveUpDom(img);
           return;
         }
-        if (url && (thumbObjectUrls.has(url) || thumbsLoaded.has(url))) {
-          // Virtual list rebuilds destroy cards; paint from session cache
-          // instead of re-fetching the same JPEG on every scroll tick.
-          if (applyCachedThumb(img)) return;
-          img.dataset.thumbWatched = "1";
-          queueThumb(img);
-          return;
-        }
+        if (applyCachedThumb(img)) return;
         // thumbWatched sticks while a retry timer is armed; exhausted retries
         // clear it so scrolling back into view can re-observe.
         if (img.dataset.thumbWatched === "1") return;
@@ -4291,26 +4299,14 @@
       }, "INFO");
     }
 
-    function startThumb(img) {
-      const url = img.dataset.thumbUrl;
-      if (!url) return;
-      if (img.dataset.thumbExhausted === "1") return;
-      if (thumbPermanentlyFailed(url)) {
-        applyThumbGaveUpDom(img);
-        pumpThumbs();
-        return;
-      }
-      if (applyCachedThumb(img)) {
-        pumpThumbs();
-        return;
-      }
-      img.dataset.thumbLoading = "1";
-      thumbBusy += 1;
-      const attempt = Number(img.dataset.thumbAttempt) || 0;
+    function fetchThumbBlob(url) {
+      // Coalesce concurrent requests only. Versions may be 0, 1 or a second-
+      // precision mtime. Never persist decrypted JPEGs or error placeholders.
+      if (thumbRequests.has(url)) return thumbRequests.get(url);
       // fetch() so we can tell a 503 SVG placeholder from a real JPEG. Using
       // img.src alone lets some browsers fire onload on the placeholder and
       // permanently mark the card "ready" while still showing the grey icon.
-      fetch(url, { cache: "no-store", headers: { "Accept": "image/jpeg,image/*;q=0.8,*/*;q=0.5" } })
+      const request = fetch(url, { cache: "no-store", headers: { "Accept": "image/jpeg,image/*;q=0.8,*/*;q=0.5" } })
         .then((r) => {
           const thumbStatus = String(r.headers.get("X-VG-Thumb-Status") || "").toLowerCase();
           const thumbReason = String(r.headers.get("X-VG-Thumb-Reason") || "");
@@ -4339,20 +4335,62 @@
           }
           return r.blob();
         })
+        // A manual cover change can replace the request while a history
+        // thumbnail is still awaiting the old response (including a 503).
+        .then(
+          blob => thumbRequests.get(url) === request ? blob : null,
+          error => {
+            if (thumbRequests.get(url) !== request) return null;
+            throw error;
+          }
+        )
+        .finally(() => {
+          if (thumbRequests.get(url) === request) thumbRequests.delete(url);
+        });
+      thumbRequests.set(url, request);
+      return request;
+    }
+
+    function startThumb(img) {
+      const url = img.dataset.thumbUrl;
+      if (!url || img.dataset.thumbLoading === "1" || img.dataset.thumbExhausted === "1") return;
+      if (thumbPermanentlyFailed(url)) {
+        applyThumbGaveUpDom(img);
+        pumpThumbs();
+        return;
+      }
+      if (applyCachedThumb(img)) {
+        pumpThumbs();
+        return;
+      }
+      img.dataset.thumbLoading = "1";
+      thumbBusy += 1;
+      const attempt = Number(img.dataset.thumbAttempt) || 0;
+      const token = {};
+      img._thumbRequest = token;
+      fetchThumbBlob(url)
         .then((blob) => {
-          if (!img.isConnected || img.dataset.thumbUrl !== url) {
+          if (!img.isConnected || img.dataset.thumbUrl !== url || img._thumbRequest !== token) {
             thumbBusy = Math.max(0, thumbBusy - 1);
             pumpThumbs();
             return;
           }
-          if (img._thumbObjectUrl) {
-            try { URL.revokeObjectURL(img._thumbObjectUrl); } catch (_) {}
-            img._thumbObjectUrl = "";
+          if (!blob) {
+            // Rejoin the replacement request or display its cached result.
+            thumbBusy = Math.max(0, thumbBusy - 1);
+            img._thumbRequest = null;
+            img.dataset.thumbLoading = "";
+            queueThumb(img);
+            return;
           }
-          const objUrl = URL.createObjectURL(blob);
-          // Cache owns the object URL across virtual-list card rebuilds.
-          rememberThumbObjectUrl(url, objUrl);
+          // All consumers of a shared response must use the same object URL.
+          let entry = thumbObjectUrls.get(url);
+          if (!entry) {
+            const objUrl = URL.createObjectURL(blob);
+            entry = rememberThumbObjectUrl(url, objUrl);
+          }
           img.onload = () => {
+            img.onload = img.onerror = null;
             thumbBusy = Math.max(0, thumbBusy - 1);
             if (!img.isConnected || img.dataset.thumbUrl !== url) {
               pumpThumbs();
@@ -4368,7 +4406,9 @@
             pumpThumbs();
           };
           img.onerror = () => {
+            img.onload = img.onerror = null;
             thumbBusy = Math.max(0, thumbBusy - 1);
+            if (thumbObjectUrls.get(url) === entry) forgetThumbObjectUrl(url);
             if (!img.isConnected || img.dataset.thumbUrl !== url) {
               pumpThumbs();
               return;
@@ -4376,14 +4416,16 @@
             img.dataset.thumbLoading = "";
             thumbLoadFailed(img, "blob_decode");
           };
-          img.src = objUrl;
+          displayThumbObjectUrl(img, url, entry);
+          img._thumbRequest = null;
         })
         .catch((err) => {
           thumbBusy = Math.max(0, thumbBusy - 1);
-          if (img.dataset.thumbUrl !== url) {
+          if (img.dataset.thumbUrl !== url || img._thumbRequest !== token) {
             pumpThumbs();
             return;
           }
+          img._thumbRequest = null;
           img.dataset.thumbLoading = "";
           if (img.isConnected) {
             if (err && err.permanent) {
@@ -4414,10 +4456,6 @@
       img.dataset.thumbAttempt = "0";
       img.dataset.thumbWatched = "1";
       if (img.dataset.thumbUrl) {
-        thumbsLoaded.add(img.dataset.thumbUrl);
-        if (src && !src.startsWith("data:") && !thumbObjectUrls.has(img.dataset.thumbUrl)) {
-          rememberThumbObjectUrl(img.dataset.thumbUrl, src);
-        }
         const tid = thumbIdFromUrl(img.dataset.thumbUrl);
         if (tid) forgetThumbAwaitCatalog(tid);
       }
@@ -4541,6 +4579,13 @@
       }
       if (img.dataset.thumbUrl) forgetThumbObjectUrl(img.dataset.thumbUrl);
       if (url) forgetThumbObjectUrl(url);
+      // Replacing the source can cancel a pending image decode without firing
+      // either completion event. Release its queue slot before re-enqueueing.
+      if (img.onload && img.dataset.thumbLoading === "1") {
+        img.onload = img.onerror = null;
+        thumbBusy = Math.max(0, thumbBusy - 1);
+      }
+      img._thumbRequest = null;
       img.dataset.thumbUrl = url;
       img.dataset.thumbAttempt = "0";
       img.dataset.thumbReady = "";
@@ -7818,6 +7863,8 @@
 
     const HARD_EXTS = new Set([".mkv", ".avi", ".wmv", ".flv", ".rmvb", ".rm", ".ts", ".m2ts", ".mpg", ".mpeg"]);
     let hlsPlayer = null;
+    let hlsLoadPromise = null;
+    let hlsRequestSeq = 0;
     let segPlay = null;
     let currentPlayId = "";
     let currentPlayMeta = { name: "", folder: "" };
@@ -7860,6 +7907,7 @@
     });
 
     function destroyHls() {
+      hlsRequestSeq += 1;
       if (hlsPlayer) {
         try { hlsPlayer.destroy(); } catch (_) {}
         hlsPlayer = null;
@@ -7897,13 +7945,67 @@
       go(segPlay.index);
     }
 
-    function playHls(url, fallback) {
+    function ensureHlsLoaded() {
+      if (window.Hls) return Promise.resolve(window.Hls);
+      if (hlsLoadPromise) return hlsLoadPromise;
+      hlsLoadPromise = new Promise((resolve) => {
+        const script = document.createElement("script");
+        script.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js";
+        script.async = true;
+        const finish = () => {
+          clearTimeout(timer);
+          script.onload = script.onerror = null;
+          script.remove();
+          resolve(window.Hls || null);
+        };
+        const timer = setTimeout(finish, 8000);
+        script.onload = script.onerror = finish;
+        document.head.appendChild(script);
+      }).finally(() => {
+        // Only share an in-flight request. A later play can retry after a CDN failure.
+        hlsLoadPromise = null;
+      });
+      return hlsLoadPromise;
+    }
+
+    async function playHls(url, fallback) {
       const video = $("player");
-      if (window.Hls && Hls.isSupported()) {
-        hlsPlayer = new Hls({ enableWorker: true });
-        hlsPlayer.loadSource(url);
-        hlsPlayer.attachMedia(video);
-        hlsPlayer.on(Hls.Events.MANIFEST_PARSED, () => {
+      // Native playback needs no library or external request.
+      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = url;
+        video.play().catch((err) => {
+          clientLog("player_play_rejected", {
+            ...mediaErrorFields(video),
+            reason: String(err),
+          }, "WARN", currentOperationId);
+        });
+        return;
+      }
+
+      // Clear the previous source before waiting, so its time cannot be
+      // restored or saved as the new video's progress.
+      if (video.hasAttribute("src")) {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      }
+      const requestSeq = hlsRequestSeq;
+      const active = () => requestSeq === hlsRequestSeq && video.isConnected;
+      const failed = () => {
+        if (!active()) return;
+        destroyHls();
+        if (fallback) fallback();
+        else $("modalInfo").textContent = "HLS 播放失败。请用「系统播放器」打开，或检查网络与分片是否完整。";
+      };
+      try {
+        const HlsCtor = await ensureHlsLoaded();
+        if (!active()) return;
+        if (!HlsCtor || !HlsCtor.isSupported()) {
+          return failed();
+        }
+        hlsPlayer = new HlsCtor({ enableWorker: true });
+        hlsPlayer.on(HlsCtor.Events.MANIFEST_PARSED, () => {
+          if (!active()) return;
           clientLog("hls_manifest_parsed", {
             video_id: currentPlayId,
             url,
@@ -7915,7 +8017,8 @@
             }, "WARN", currentOperationId);
           });
         });
-        hlsPlayer.on(Hls.Events.ERROR, (_, data) => {
+        hlsPlayer.on(HlsCtor.Events.ERROR, (_, data) => {
+          if (!active()) return;
           clientLog("hls_error", {
             video_id: currentPlayId,
             url,
@@ -7925,28 +8028,13 @@
             response_code: data && data.response ? data.response.code : "",
             error: data && data.error ? String(data.error) : "",
           }, data && data.fatal ? "ERROR" : "WARN", currentOperationId);
-          if (data && data.fatal) {
-            destroyHls();
-            if (typeof fallback === "function") fallback();
-            else {
-              $("modalInfo").textContent =
-                "HLS 播放失败。请用「系统播放器」打开，或检查分片是否完整。";
-            }
-          }
+          if (data && data.fatal) failed();
         });
-        return;
+        hlsPlayer.loadSource(url);
+        if (active()) hlsPlayer.attachMedia(video);
+      } catch (_) {
+        failed();
       }
-      if (video.canPlayType("application/vnd.apple.mpegurl")) {
-        video.src = url;
-        video.play().catch((err) => {
-          clientLog("player_play_rejected", {
-            ...mediaErrorFields(video),
-            reason: String(err),
-          }, "WARN", currentOperationId);
-        });
-        return;
-      }
-      if (typeof fallback === "function") fallback();
     }
 
     function stopConvertPoll() {
@@ -8588,9 +8676,11 @@
     }
 
     function resumePlayback(video, id) {
+      video.onloadedmetadata = null;
       const t = getPlayProgress(id);
       if (!(t > 0)) return;
       const seek = () => {
+        video.onloadedmetadata = null;
         try {
           if (video.duration && t < video.duration - 2) {
             video.currentTime = t;
@@ -8604,7 +8694,7 @@
         } catch (_) {}
       };
       if (video.readyState >= 1) seek();
-      else video.addEventListener("loadedmetadata", seek, { once: true });
+      else video.onloadedmetadata = seek;
     }
 
     function openPlayer(id, name, meta, ext, kind, segCount, extra) {
@@ -8856,6 +8946,7 @@
       const chips = $("playerChips");
       if (chips) chips.innerHTML = "";
       video.onended = null;
+      video.onloadedmetadata = null;
       video.pause();
       video.removeAttribute("src");
       video.load();
@@ -10601,6 +10692,9 @@
       const thumbV = Number((data && data.thumb_v) || Date.now()) || Date.now();
       const root = String(rootHint || (currentPlayMeta && currentPlayMeta.root) || "");
       const url = thumbUrlFor(thumbId, thumbV, root);
+      // Two manual replacements can share the same second-level version.
+      thumbRequests.delete(url);
+      forgetThumbObjectUrl(url);
       let cardsHit = 0;
       let imgsHit = 0;
       let rowsHit = 0;

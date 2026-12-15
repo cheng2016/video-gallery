@@ -16,6 +16,7 @@ from vg.catalog_db import (
     load_catalog_videos,
     catalog_mtime,
     catalog_structure_mtime,
+    patch_catalog_video_fields,
     query_catalog_facets,
     query_catalog_page,
     query_catalogs_page,
@@ -105,7 +106,7 @@ class CatalogDbTests(unittest.TestCase):
         reference_cache = self.base / "reference-cache"
         self.assertTrue(save_catalog(reference_cache, root, all_rows))
 
-        for sort in ("duration_desc", "size_desc", "mtime_desc", "duration_asc", "name"):
+        for sort in ("duration_desc", "size_desc", "mtime_desc", "duration_asc", "size_asc", "mtime_asc", "name"):
             with self.subTest(sort=sort):
                 expected, _ = query_catalog_page(reference_cache, sort=sort, limit=len(all_rows))
                 ids = []
@@ -114,6 +115,19 @@ class CatalogDbTests(unittest.TestCase):
                     self.assertEqual(count, len(all_rows))
                     ids.extend(row["id"] for row in rows)
                 self.assertEqual(ids, [row["id"] for row in expected])
+
+    def test_same_id_on_two_disks_keeps_both_rows_and_their_own_root(self) -> None:
+        caches = [self.base / "first", self.base / "second"]
+        roots = [self.base / "disk-A", self.base / "disk-B"]
+        for root, cache in zip(roots, caches):
+            item = self._item(vid="1" * 16, rel="电影/片名.mp4")
+            self.assertTrue(save_catalog(cache, root, [item]))
+        for offset, root in enumerate(roots):
+            page, count = query_catalogs_page(
+                caches, search="片名", category="电影", sort="name", offset=offset, limit=1,
+            )
+            self.assertEqual(count, 2)
+            self.assertEqual([row["root"] for row in page], [str(root.resolve())])
 
     def test_validation_marker_does_not_touch_catalog_mtime(self) -> None:
         root = self.base / "validation-lib"
@@ -144,6 +158,68 @@ class CatalogDbTests(unittest.TestCase):
         self.assertEqual(len(by_rel), 2)
         self.assertEqual(by_rel["a.mp4"]["duration"], 12.5)
         self.assertEqual(by_rel["b.mp4"]["id"], "bbbbbbbbbbbbbbbb")
+
+    def test_patch_same_id_can_restore_original_value_in_one_batch(self) -> None:
+        cache = self.base / "cache"
+        original = self._item(vid="a" * 16, rel="a.mp4", duration=10)
+        self.assertTrue(save_catalog(cache, self.base, [original]))
+        patches = [dict(original, duration=20), original]
+        committed = patch_catalog_video_fields(cache, self.base, patches, fields=("duration",))
+        self.assertEqual(committed, patches)
+        self.assertEqual(load_catalog_videos(cache)[0]["duration"], 10)
+
+    def test_upsert_can_reuse_a_path_freed_earlier_in_the_batch(self) -> None:
+        cache = self.base / "cache"
+        old = self._item(vid="a" * 16, rel="old.mp4")
+        moved = self._item(vid=old["id"], rel="new.mp4")
+        replacement = self._item(vid="b" * 16, rel="OLD.mp4")
+        self.assertTrue(save_catalog(cache, self.base, [old]))
+        batch = [moved, replacement]
+        self.assertEqual(upsert_catalog_videos(cache, self.base, batch, allow_insert=True), 2)
+        self.assertEqual(
+            {row["id"]: row["rel"] for row in load_catalog_videos(cache)},
+            {old["id"]: "new.mp4", replacement["id"]: "OLD.mp4"},
+        )
+
+    def test_upsert_paths_follow_sqlite_ascii_only_nocase(self) -> None:
+        cache = self.base / "cache"
+        batch = [
+            self._item(vid="a" * 16, rel="Å.mp4"),
+            self._item(vid="b" * 16, rel="å.mp4"),
+            self._item(vid="c" * 16, rel="Å.MP4"),
+        ]
+        self.assertEqual(upsert_catalog_videos(cache, self.base, batch, allow_insert=True), 3)
+        self.assertEqual(
+            {row["rel"]: row["id"] for row in load_catalog_videos(cache)},
+            {"Å.MP4": "c" * 16, "å.mp4": "b" * 16},
+        )
+
+    def test_large_writes_use_batched_video_lookups(self) -> None:
+        cache = self.base / "cache"
+        rows = [self._item(vid=f"{i:016x}", rel=f"{i}.mp4") for i in range(901)]
+        self.assertTrue(save_catalog(cache, self.base, rows))
+        connect = catalog_db._connect
+        selects = 0
+
+        def trace(sql: str) -> None:
+            nonlocal selects
+            if sql.lstrip().upper().startswith("SELECT") and "FROM VIDEOS" in sql.upper():
+                selects += 1
+
+        def traced_connect(path):
+            conn = connect(path)
+            conn.set_trace_callback(trace)
+            return conn
+
+        with mock.patch.object(catalog_db, "_connect", traced_connect):
+            self.assertEqual(upsert_catalog_videos(cache, self.base, rows), len(rows))
+            self.assertIn(selects, range(1, 5))
+            selects = 0
+            patches = [dict(row, duration=30) for row in rows]
+            committed = patch_catalog_video_fields(cache, self.base, patches, fields=("duration",))
+            self.assertEqual(len(committed), len(rows))
+            self.assertIn(selects, range(1, 3))
+        self.assertEqual([row.get("duration") for row in load_catalog_videos(cache)], [30] * len(rows))
 
     def test_probe_upsert_does_not_change_structure_mtime(self) -> None:
         root = self.base / "struct-lib"
@@ -337,6 +413,8 @@ class CatalogDbTests(unittest.TestCase):
             self.assertGreaterEqual(stage_log.kwargs[stage], 0)
         with_ext = facets_from_rows(loaded, category="电影", folder="电影", ext=".mp4")
         without_ext = facets_from_rows(loaded, category="电影", folder="电影", ext="")
+        combined = facets_from_rows(loaded, category="电影", folder="电影", ext=".mp4", include_other_types=True)
+        self.assertEqual(combined, dict(with_ext, types=without_ext["types"]))
         self.assertEqual({row["id"] for row in with_ext["genres"]}, {"动作"})
         self.assertEqual({row["id"] for row in without_ext["types"]}, {".mp4", ".mkv"})
         self.assertEqual(query_catalog_facets(cache, category="电影", folder="电影", ext=".mp4")["genres"], with_ext["genres"])

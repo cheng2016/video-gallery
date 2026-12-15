@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from vg import catalog_db, scan
 from vg.scan import directory_walk_workers, expand_scan_walk_jobs, scan_videos
 from vg.state import STATE
 
@@ -62,11 +63,14 @@ class ScanWalkParallelTests(unittest.TestCase):
             folder.mkdir(parents=True)
             (folder / f"{name}.mp4").write_bytes(b"x" * 200_000)
         (other / "clip.mp4").write_bytes(b"x" * 200_000)
-        shallow, leaves = expand_scan_walk_jobs(
-            self.root,
-            ["Drivers", "Users"],
-            target_jobs=8,
-        )
+        with mock.patch.object(scan, "_scan_walk_child_dirs", wraps=scan._scan_walk_child_dirs) as listing:
+            shallow, leaves = expand_scan_walk_jobs(
+                self.root,
+                ["Drivers", "Users"],
+                target_jobs=8,
+            )
+        listed = [call.args[0] for call in listing.call_args_list]
+        self.assertEqual(len(listed), len(set(listed)))
         labels = {name for name, _path in leaves}
         self.assertIn("Users", {name for name, _path in shallow})
         self.assertTrue(any(name.startswith("Users/") for name in labels))
@@ -147,6 +151,38 @@ class ScanWalkParallelTests(unittest.TestCase):
             scan_videos(self.root, do_thumbs=False, incremental=True, quiet=True)
             self.assertGreater(len(saves), before)
             self.assertIn("extra", self._names())
+
+    def test_incremental_scan_reads_one_snapshot_for_segments_and_targeted_rescan(self) -> None:
+        for i in range(2):
+            (self.root / "alpha" / f"{i}.ts").write_bytes(b"\x47" * 300_000)
+        (self.root / "beta" / "index.m3u8").write_text("#EXTM3U\n", encoding="utf-8")
+        with (
+            mock.patch.dict(STATE, root=self.root, mounted_roots=[str(self.root)]),
+            mock.patch("vg.privacy.resolve_cache_dir_for_root", return_value=self.cache),
+            mock.patch("vg.scan.save_prefs"),
+            mock.patch("vg.dir_snapshot.DirSnapshot.volume_usn_unchanged", return_value=False),
+        ):
+            scan_videos(self.root, do_thumbs=False, incremental=False, quiet=True)
+            probes = [dict(v, duration=12) for v in STATE["videos"]]
+            self.assertEqual(len(probes), 5)
+            self.assertEqual(catalog_db.upsert_catalog_videos(self.cache, self.root, probes), 5)
+            STATE["videos"] = []
+            with mock.patch.object(catalog_db, "load_catalog_videos", wraps=catalog_db.load_catalog_videos) as load:
+                scan_videos(self.root, do_thumbs=False, incremental=True, quiet=True)
+                load.assert_called_once_with(self.cache, self.root, restore_search_cache=True)
+                special = {v["kind"]: v["duration"] for v in STATE["videos"] if v.get("kind")}
+                self.assertEqual(special, {"ts_set": 12, "m3u8": 12})
+
+                (self.root / "alpha" / "alpha.mp4").rename(self.root / "alpha" / "new.mp4")
+                (self.root / "beta" / "beta.mp4").write_bytes(b"y" * 210_000)
+                load.reset_mock()
+                scan_videos(self.root, do_thumbs=False, incremental=True, quiet=True, only_folders={"alpha", "beta"})
+                load.assert_called_once_with(self.cache, self.root, restore_search_cache=True)
+            rows = {v["rel"]: v.get("duration") for v in catalog_db.load_catalog_videos(self.cache)}
+            self.assertEqual(rows, {
+                "alpha/new.mp4": None, "alpha/0.ts": 12, "beta/index.m3u8": 12,
+                "beta/beta.mp4": None, "gamma/gamma.mp4": 12,
+            })
 
     def test_background_walk_uses_cpu_minus_two(self) -> None:
         self.assertEqual(directory_walk_workers(12, top_dirs=29, background=True), 10)

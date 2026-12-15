@@ -66,69 +66,50 @@ def _norm(value: str) -> str:
     return unicodedata.normalize("NFKC", value or "").casefold().strip()
 
 
-def _score_keyword(
-    keyword: str,
-    *,
-    filename: str,
-    folder_segments: set[str],
-    text: str,
-    tokens: set[str],
-) -> int:
-    key = _norm(keyword)
-    if not key:
-        return 0
-    if key in folder_segments:
-        return 5
-    if key.isascii():
-        if " " in key:
-            return 4 if re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", text) else 0
-        return 4 if key in tokens else 0
-    if key in filename:
-        return 4
-    if any(key in segment for segment in folder_segments):
-        return 3
-    return 0
-
-
-def _detect_axis(
-    definitions: tuple[tuple[str, tuple[str, ...]], ...],
-    rel: str,
-    name: str,
-    *,
-    limit: int,
-) -> list[str]:
-    normalized_rel = _norm((rel or "").replace("\\", "/"))
-    filename = _norm(name or PurePath(normalized_rel).stem)
-    parts = [part for part in normalized_rel.split("/") if part]
-    folder_segments = set(parts[:-1])
-    text = f"{' '.join(parts)} {filename}"
-    tokens = set(_TOKEN_RE.findall(text))
-    scored: list[tuple[int, int, str]] = []
-    for order, (label, keywords) in enumerate(definitions):
-        score = max(
-            (
-                _score_keyword(
-                    keyword,
-                    filename=filename,
-                    folder_segments=folder_segments,
-                    text=text,
-                    tokens=tokens,
-                )
-                for keyword in keywords
-            ),
-            default=0,
+def _compile_axis(definitions):
+    """Normalize fixed vocabulary and compile word boundaries once per process."""
+    rules = []
+    for label, keywords in definitions:
+        keys = frozenset(_norm(key) for key in keywords if key)
+        words = frozenset(key for key in keys if key.isascii() and " " not in key)
+        phrases = tuple(
+            re.compile(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])")
+            for key in keys if key.isascii() and " " in key
         )
-        if score >= 3:
-            scored.append((-score, order, label))
-    scored.sort()
-    return [label for _, _, label in scored[:limit]]
+        substrings = tuple(key for key in keys if not key.isascii())
+        rules.append((label, keys, words, phrases, substrings))
+    return rules
+
+
+_THEME_RULES = _compile_axis(THEME_DEFS)
+_BACKGROUND_RULES = _compile_axis(BACKGROUND_DEFS)
 
 
 def classify_video_taxonomy(rel: str, name: str = "") -> tuple[list[str], list[str]]:
-    """Infer independent themes and backgrounds without changing folders."""
-    themes = _detect_axis(THEME_DEFS, rel, name, limit=4)
-    backgrounds = _detect_axis(BACKGROUND_DEFS, rel, name, limit=3)
-    return themes, backgrounds
+    """Both axes share path normalization, tokenization and scoring precedence."""
+    normalized_rel = _norm((rel or "").replace("\\", "/"))
+    filename = _norm(name or PurePath(normalized_rel).stem)
+    parts = [part for part in normalized_rel.split("/") if part]
+    folders = set(parts[:-1])
+    folder_path = "/".join(parts[:-1])
+    text = f"{' '.join(parts)} {filename}"
+    tokens = set(_TOKEN_RE.findall(text))
+
+    def detect(rules, limit: int) -> list[str]:
+        # Preserve definition order within each score, including ties at the limit.
+        exact, direct, partial = [], [], []
+        for label, keys, words, phrases, substrings in rules:
+            if not keys.isdisjoint(folders):
+                exact.append(label)
+            elif not words.isdisjoint(tokens) or any(p.search(text) for p in phrases):
+                direct.append(label)
+            elif any(key in filename for key in substrings):
+                direct.append(label)
+            elif any(key in folder_path for key in substrings):
+                partial.append(label)
+        return (exact + direct + partial)[:limit]
+
+    return detect(_THEME_RULES, 4), detect(_BACKGROUND_RULES, 3)
 
 
 def ensure_video_taxonomy(video: dict) -> tuple[list[str], list[str]]:
@@ -220,19 +201,12 @@ def taxonomy_facets_pair(videos: list[dict]) -> tuple[list[dict], list[dict]]:
             already = False
         if already:
             hot_count += 1
-            themes = video["themes"]
-            backgrounds = video["backgrounds"]
         else:
             cold_count += 1
             tc = time.perf_counter()
-            themes, backgrounds = classify_video_taxonomy(
-                video.get("rel") or "",
-                video.get("name") or "",
-            )
+        themes, backgrounds = ensure_video_taxonomy(video)
+        if not already:
             classify_ms += (time.perf_counter() - tc) * 1000.0
-            video["themes"] = themes
-            video["backgrounds"] = backgrounds
-            video["taxonomy_ver"] = TAXONOMY_VERSION
         for value in themes:
             theme_counts[value] = theme_counts.get(value, 0) + 1
         for value in backgrounds:
