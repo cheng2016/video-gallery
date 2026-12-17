@@ -508,6 +508,15 @@ class UiControlLayoutTests(unittest.TestCase):
         self.assertNotIn("const probe = new Image()", html)
         self.assertNotIn("const slowDelay = 15000", html)
 
+    def test_scan_completion_refreshes_stale_pagination_head(self) -> None:
+        """A completed scan must repaint new rows before the current offset."""
+        html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("_scanRefreshPending", html)
+        self.assertIn("state._scanRefreshPending = {", html)
+        self.assertIn("scan_completion_refresh_requested", html)
+        self.assertIn("soft: false,\n                nav: true", html)
+        self.assertIn("(silentAppendRows.length > 0 || catalogGap > 0)", html)
+
     def test_multi_disk_all_videos_badge_uses_catalog_total(self) -> None:
         html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
         self.assertIn("function catalogTotal(", html)

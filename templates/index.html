@@ -2312,6 +2312,12 @@
       _lastSortKey: "",          // renderSortTags 输入指纹
       _lastScanning: false,       // API browser-cache safety gate
       _updating: false,
+      // A scan request must invalidate the currently loaded pagination buffer
+      // once the worker finishes.  Soft polling refreshes intentionally keep
+      // that buffer, which otherwise hides files inserted at the head of the
+      // current sort until the user changes disks.
+      _scanRefreshPending: null,
+      _scanRefreshInFlight: false,
       _fullLogging: !!(window.__BOOT_DRIVES__ && window.__BOOT_DRIVES__.full_logging),
     };
 
@@ -3608,6 +3614,106 @@
           $("scanDriveBtn").disabled = scanBusy;
           $("driveSelect").disabled = scanBusy;
 
+          // The scan endpoint returns as soon as the worker is queued.  The
+          // first refresh below therefore may still see the old catalog.  A
+          // polling refresh during a scan is deliberately soft and preserves
+          // the loaded pages, so it cannot expose new rows inserted before
+          // the current offset.  Once the requested scan is no longer busy,
+          // perform one hard refresh to reset pagination and fetch the new
+          // catalog head.  This also covers very fast scans that finish before
+          // the first poll tick, since the request marker survives until here.
+          const pendingScanRefresh = state._scanRefreshPending;
+          if (pendingScanRefresh) {
+            const pendingAge = Math.max(
+              0,
+              Date.now() - Number(pendingScanRefresh.started_at || Date.now())
+            );
+            if (scanBusy) pendingScanRefresh.seen_busy = true;
+            const scanGenerationChanged =
+              Number(gen || 0) !== Number(pendingScanRefresh.start_lib_gen || 0);
+            const scanCompletionObserved =
+              !!pendingScanRefresh.seen_busy
+              || (scanGenerationChanged && pendingAge >= 3000)
+              || pendingAge >= 15000;
+            if (!scanCompletionObserved || scanBusy || state._scanRefreshInFlight) {
+              // A soft scan may reuse the startup snapshot first and defer its
+              // real directory walk. Keep the marker until that work is
+              // observable, otherwise the hard refresh would read the old
+              // catalog and clear the only completion trigger.
+            } else {
+            state._scanRefreshInFlight = true;
+            pendingScanRefresh.completed_at = Date.now();
+            clientLog("scan_completion_refresh_requested", filterStateFields({
+              root: pendingScanRefresh.path || "",
+              request_id: pendingScanRefresh.request_id || "",
+              elapsed_ms: Math.max(0, Date.now() - Number(pendingScanRefresh.started_at || Date.now())),
+              lib_gen: gen,
+              scanning: !!d.scanning,
+              scan_busy: !!d.scan_busy,
+              updating: !!d.updating,
+              meta_running: !!d.meta_running,
+            }), "INFO");
+            let hardRefresh;
+            try {
+              hardRefresh = refresh({
+                soft: false,
+                nav: true,
+                _scan_completion: true,
+                _scan_request_id: pendingScanRefresh.request_id || "",
+              });
+            } catch (error) {
+              clientLog("scan_completion_refresh_failed", filterStateFields({
+                root: pendingScanRefresh.path || "",
+                request_id: pendingScanRefresh.request_id || "",
+                error: String(error && (error.stack || error) || "unknown"),
+              }), "ERROR");
+              if (state._scanRefreshPending === pendingScanRefresh) {
+                state._scanRefreshPending = null;
+                state._scanRefreshInFlight = false;
+              }
+              hardRefresh = null;
+            }
+            if (hardRefresh && typeof hardRefresh.then === "function") {
+              Promise.resolve(hardRefresh).then(() => {
+                clientLog("scan_completion_refresh_done", filterStateFields({
+                  root: pendingScanRefresh.path || "",
+                  request_id: pendingScanRefresh.request_id || "",
+                  elapsed_ms: Math.max(0, Date.now() - Number(pendingScanRefresh.completed_at || Date.now())),
+                  total: state.totalCount || 0,
+                  loaded: state.loadedVideos ? state.loadedVideos.length : 0,
+                }), "INFO");
+                if (state._scanRefreshPending === pendingScanRefresh) {
+                  state._scanRefreshPending = null;
+                  state._scanRefreshInFlight = false;
+                }
+              }).catch((error) => {
+                clientLog("scan_completion_refresh_failed", filterStateFields({
+                  root: pendingScanRefresh.path || "",
+                  request_id: pendingScanRefresh.request_id || "",
+                  error: String(error && (error.stack || error) || "unknown"),
+                }), "ERROR");
+                if (state._scanRefreshPending === pendingScanRefresh) {
+                  pendingScanRefresh.retry_count =
+                    Number(pendingScanRefresh.retry_count || 0) + 1;
+                  state._scanRefreshInFlight = false;
+                  if (pendingScanRefresh.retry_count >= 3) {
+                    state._scanRefreshPending = null;
+                  }
+                }
+              });
+            } else {
+              // A throttled refresh is queued internally by refresh().  The
+              // merged request retains soft:false, so the marker can be
+              // cleared now without scheduling another hard refresh on the
+              // next poll tick.
+              if (state._scanRefreshPending === pendingScanRefresh) {
+                state._scanRefreshPending = null;
+                state._scanRefreshInFlight = false;
+              }
+            }
+            }
+          }
+
           // Watchdog: a queued soft refresh whose timer never fires leaves the
           // grid stuck (see log 233: timer-3 scheduled, no refresh_timer_fired).
           const pendingRefresh = state._refreshPending || null;
@@ -4719,19 +4825,43 @@
         const data = await r.json();
         if (!r.ok || !data.ok) {
           alert(data.msg || "无法开始扫描");
+          state._scanRefreshPending = null;
+          state._scanRefreshInFlight = false;
           $("scanDriveBtn").disabled = false;
           $("rescanBtn").disabled = false;
           $("driveSelect").disabled = false;
           return;
         }
+        // Keep this marker until polling observes the worker has finished.
+        // The POST only acknowledges queueing and can return before the scan
+        // has published its catalog.
+        state._scanRefreshPending = {
+          path,
+          force: !!force,
+          request_id: newOperationId("scan-request"),
+          started_at: Date.now(),
+          start_lib_gen: Number(state._libGen || 0),
+          seen_busy: false,
+        };
+        state._scanRefreshInFlight = false;
         if (data.msg) $("status").textContent = data.msg;
         await refresh({ soft: !!sameDrive, nav: true });
         startPoll();
       } catch (e) {
         alert("请求失败: " + e);
+        // The POST may have succeeded and only the immediate UI refresh may
+        // have failed.  Keep the completion marker in that case so polling
+        // can perform the hard refresh after the worker publishes its catalog.
+        const scanWasAccepted = !!state._scanRefreshPending;
+        if (!scanWasAccepted) state._scanRefreshInFlight = false;
         $("scanDriveBtn").disabled = false;
         $("rescanBtn").disabled = false;
         $("driveSelect").disabled = false;
+        if (scanWasAccepted) {
+          try { startPoll(); } catch (_) {}
+        } else {
+          state._scanRefreshPending = null;
+        }
       }
     }
 
@@ -7299,7 +7429,12 @@
         // Repeating rebase on every poll (same total, new ids at current
         // offset) shrinks 80 loaded cards back to pageSize=20 (log 236).
         if (
-          silentAppendRows.length > 0
+          // A new row can be inserted before the current offset while the
+          // sampled page still contains only already-loaded IDs.  In that
+          // case silentAppendRows is empty even though the preserved head is
+          // stale.  Rebase on any catalog growth so the new sorted head is
+          // fetched and painted.
+          (silentAppendRows.length > 0 || catalogGap > 0)
           && catalogGap > 0
           && !alreadyRebasedForTotal
           && token === refreshToken
