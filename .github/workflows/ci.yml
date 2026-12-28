@@ -24,4 +24,5 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
       - name: Run tests
-        run: python -m unittest discover -s tests -v
+        # -t . so tests/__init__.py loads the path sandbox before test modules.
+        run: python -m unittest discover -s tests -t . -v

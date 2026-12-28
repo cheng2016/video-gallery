@@ -1809,6 +1809,15 @@ def read_catalog_root(cache: Path) -> str:
         return ""
     with _db_guard(cache, "catalog_read_root"):
         try:
+            # 启动时要挨个问所有片库的根。只读打开，跳过建表/迁移检查。
+            conn = _connect_readonly(cache)
+            try:
+                return (_meta_get(conn, "root") or "").strip()
+            finally:
+                conn.close()
+        except (sqlite3.Error, ValueError, OSError):
+            pass
+        try:
             conn = _connect(cache)
             try:
                 return (_meta_get(conn, "root") or "").strip()
@@ -1816,6 +1825,54 @@ def read_catalog_root(cache: Path) -> str:
                 conn.close()
         except sqlite3.Error:
             return ""
+
+
+def _connect_readonly(cache: Path) -> sqlite3.Connection:
+    """只读打开。调用方要持有该片库的 ``_db_guard``。"""
+    path = catalog_db_path(cache)
+    assert path is not None
+    query = "mode=ro"
+    # 没有未合并的 WAL 时数据都在主库里：immutable 跳过加锁和 shm，几百个片库快数倍。
+    try:
+        wal_size = Path(f"{path}-wal").stat().st_size
+    except FileNotFoundError:
+        wal_size = 0
+    if not wal_size:
+        query += "&immutable=1"
+    conn = sqlite3.connect(
+        f"{path.resolve().as_uri()}?{query}", uri=True, timeout=30.0, isolation_level=None,
+    )
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def load_catalog_videos_matching(
+    cache: Path, file_sigs: list[str], sizes: list[int],
+) -> list[dict]:
+    """只读出指纹或大小命中的行，供跨盘预览图复用。
+
+    结果是超集，调用方还要按内容键复核。旧结构或只读打不开时回退到整库读取。
+    """
+    clauses: list[str] = []
+    if file_sigs:
+        clauses.append(f"file_sig IN ({','.join('?' * len(file_sigs))})")
+    if sizes:
+        clauses.append(f"size IN ({','.join('?' * len(sizes))})")
+    if not clauses or not catalog_exists(cache):
+        return []
+    try:
+        with _db_guard(cache, "catalog_load_matching"):
+            conn = _connect_readonly(cache)
+            try:
+                rows = conn.execute(
+                    f"SELECT data FROM videos WHERE {' OR '.join(clauses)}",
+                    [*file_sigs, *sizes],
+                ).fetchall()
+            finally:
+                conn.close()
+    except (sqlite3.Error, ValueError, OSError):
+        return load_catalog_videos(cache)
+    return [item for item in map(_decode_row, rows) if item and item.get("id")]
 
 
 def find_probe_donor(

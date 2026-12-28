@@ -103,10 +103,38 @@ def _iter_memory_videos() -> list[dict]:
     return out
 
 
-def _iter_preview_cache_index_videos() -> list[tuple[dict, Path]]:
-    """从已知 SQLite 片库收集 (video, cache_dir)。"""
-    from vg.catalog_db import iter_catalog_cache_dirs, load_catalog_videos
+# 超过这么多查询参数就整库读，避开 SQLite 的参数上限。
+_MAX_LOOKUP_PARAMS = 900
 
+
+def _catalog_lookup_params(wanted_keys: set[str] | None) -> tuple[list[str], list[int]] | None:
+    """内容键 → (指纹列表, 大小列表)。None 表示需要整库读取。"""
+    if wanted_keys is None:
+        return None
+    sigs: set[str] = set()
+    sizes: set[int] = set()
+    for key in wanted_keys:
+        prefix, _, value = key.partition(":")
+        if prefix == "sig":
+            sigs.add(value)
+        else:
+            sizes.add(int(value.rsplit("|", 1)[1]))
+    if len(sigs) + len(sizes) > _MAX_LOOKUP_PARAMS:
+        return None
+    return sorted(sigs), sorted(sizes)
+
+
+def _iter_preview_cache_index_videos(
+    wanted_keys: set[str] | None = None,
+) -> list[tuple[dict, Path]]:
+    """从已知 SQLite 片库收集 (video, cache_dir)。传入 wanted_keys 时在 SQL 里先过滤。"""
+    from vg.catalog_db import (
+        iter_catalog_cache_dirs,
+        load_catalog_videos,
+        load_catalog_videos_matching,
+    )
+
+    lookup = _catalog_lookup_params(wanted_keys)
     started = time.perf_counter()
     cpu_started = time.thread_time()
     rows: list[tuple[dict, Path]] = []
@@ -120,7 +148,11 @@ def _iter_preview_cache_index_videos() -> list[tuple[dict, Path]]:
         for cache in caches:
             load_started = time.perf_counter()
             load_cpu_started = time.thread_time()
-            videos = load_catalog_videos(cache)
+            videos = (
+                load_catalog_videos(cache)
+                if lookup is None
+                else load_catalog_videos_matching(cache, *lookup)
+            )
             load_ms = (time.perf_counter() - load_started) * 1000.0
             load_cpu_ms = (time.thread_time() - load_cpu_started) * 1000.0
             cache_details.append({
@@ -247,7 +279,7 @@ def build_thumb_source_index(wanted_keys: set[str] | None = None) -> dict[str, P
     memory_register_cpu_ms = (time.thread_time() - stage_cpu_started) * 1000.0
     stage_started = time.perf_counter()
     catalog_lookup_skipped = wanted_keys is not None and wanted_keys.issubset(index)
-    catalog_videos = [] if catalog_lookup_skipped else _iter_preview_cache_index_videos()
+    catalog_videos = [] if catalog_lookup_skipped else _iter_preview_cache_index_videos(wanted_keys)
     catalog_load_ms = (time.perf_counter() - stage_started) * 1000.0
     stage_started = time.perf_counter()
     stage_cpu_started = time.thread_time()

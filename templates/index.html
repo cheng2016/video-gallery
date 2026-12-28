@@ -2426,7 +2426,10 @@
         },
         body: JSON.stringify(body),
         keepalive: true,
-      }).then((response) => {
+      }).then(async (response) => {
+        // 必须读完响应体：否则 Chrome 一直算这条 keepalive 请求未结束，
+        // 请求体累计到 64KB 后，本页之后的日志全部 Failed to fetch。
+        await response.arrayBuffer();
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
       }).catch((error) => {
         const now = Date.now();

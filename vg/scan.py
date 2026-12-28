@@ -489,8 +489,10 @@ def start_scan(
             lock_held_ms=lock.get("held_ms") or 0,
             thread=threading.current_thread().name,
         )
-        holder = lock.get("holder") or "其他任务"
-        return False, f"正在扫描中（{holder}），请稍候"
+        # holder 是内部任务名，只进日志；弹窗给用户看得懂的说法。
+        if str(lock.get("holder") or "").startswith("bg_snapshot_verify:"):
+            return False, "后台正在核对目录变化，几秒后再点一次"
+        return False, "正在扫描中，请稍候"
 
     root = root.resolve()
     if not root.is_dir():
