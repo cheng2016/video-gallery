@@ -123,6 +123,7 @@ def _convert_job_public(job: dict) -> dict:
         "target_fps": int(job.get("target_fps") or 0) or None,
         "out_ext": job.get("out_ext") or "",
         "scale": int(job.get("scale") or 0) or 0,
+        "rotate": int(job.get("rotate") or 0) or 0,
         "video_encoder": job.get("video_encoder") or "",
         "audio_encoder": job.get("audio_encoder") or "",
         "excerpt_start": (job.get("excerpt") or {}).get("start")
@@ -145,6 +146,11 @@ def convert_kind_label(job: dict) -> str:
             parts.append(f"降帧→{job['target_fps']}")
         if job.get("scale"):
             parts.append(f"压缩{job['scale']}p")
+        rot = normalize_rotate(job.get("rotate"))
+        if rot == 90:
+            parts.append("顺时针90°")
+        elif rot == -90:
+            parts.append("逆时针90°")
         enc = (job.get("video_encoder") or "auto").lower()
         if enc in ("h264", "h265"):
             parts.append(enc.upper())
@@ -296,6 +302,35 @@ def normalize_scale(raw, height=None) -> int:
     return value
 
 
+def normalize_rotate(raw) -> int:
+    """Return 0 / 90 (clockwise) / -90 (counter-clockwise)."""
+    if raw is None or raw == "" or raw is False:
+        return 0
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        value = int(round(float(raw)))
+        if value in (90,):
+            return 90
+        if value in (-90, 270):
+            return -90
+        return 0
+    text = str(raw).strip().lower()
+    if text in ("0", "none", "no", "off", "false"):
+        return 0
+    if text in ("90", "cw", "clockwise", "clock", "right"):
+        return 90
+    if text in ("-90", "270", "ccw", "counterclockwise", "counter-clockwise", "anticlockwise", "left"):
+        return -90
+    try:
+        value = int(round(float(text)))
+    except (TypeError, ValueError):
+        return 0
+    if value in (90,):
+        return 90
+    if value in (-90, 270):
+        return -90
+    return 0
+
+
 def _ffmpeg_popen_flags() -> int:
     flags = 0
     if sys.platform == "win32":
@@ -358,6 +393,7 @@ def enqueue_convert_job(
     target_fps: int | None = None,
     out_ext: str | None = None,
     scale: int | None = None,
+    rotate: int | None = None,
     video_encoder: str | None = None,
     audio_encoder: str | None = None,
     excerpt: dict | None = None,
@@ -398,6 +434,7 @@ def enqueue_convert_job(
     stored_encoder = normalize_video_encoder(video_encoder) if kind == "transcode" else ""
     stored_audio = normalize_audio_encoder(audio_encoder) if kind == "transcode" else ""
     stored_scale = normalize_scale(scale) if kind == "transcode" else 0
+    stored_rotate = normalize_rotate(rotate) if kind == "transcode" else 0
     stored_ext = ""
     if kind == "transcode":
         ext = (out_ext or "mp4").lstrip(".").lower()
@@ -413,6 +450,7 @@ def enqueue_convert_job(
         f"[转换队列] 入队请求 kind={kind} vid={vid} root={root or ''} "
         f"name={name or ''} target_fps={stored_target or '-'} "
         f"out_ext={stored_ext or '-'} scale={stored_scale or 0} "
+        f"rotate={stored_rotate or 0} "
         f"encoder={stored_encoder or '-'} audio={stored_audio or '-'}"
     )
     with _convert_lock:
@@ -430,6 +468,7 @@ def enqueue_convert_job(
                     int(job.get("target_fps") or 0) == int(stored_target or 0)
                     and (job.get("out_ext") or "") == stored_ext
                     and int(job.get("scale") or 0) == int(stored_scale or 0)
+                    and int(job.get("rotate") or 0) == int(stored_rotate or 0)
                     and (job.get("video_encoder") or "auto") == (stored_encoder or "auto")
                     and (job.get("audio_encoder") or "auto") == (stored_audio or "auto")
                 )
@@ -466,6 +505,7 @@ def enqueue_convert_job(
             "target_fps": stored_target,
             "out_ext": stored_ext,
             "scale": stored_scale,
+            "rotate": stored_rotate,
             "video_encoder": stored_encoder,
             "audio_encoder": stored_audio,
             "excerpt": stored_excerpt,
@@ -966,6 +1006,7 @@ def _transcode_stem_suffix(
     scale: int,
     out_ext: str,
     audio_encoder: str = "auto",
+    rotate: int = 0,
 ) -> str:
     bits: list[str] = []
     enc = normalize_video_encoder(encoder)
@@ -978,6 +1019,11 @@ def _transcode_stem_suffix(
         bits.append(f"{int(scale)}p")
     if target_fps:
         bits.append(f"{int(target_fps)}fps")
+    rot = normalize_rotate(rotate)
+    if rot == 90:
+        bits.append("cw")
+    elif rot == -90:
+        bits.append("ccw")
     # Do not embed out_ext in the stem (avoid name_mkv.mkv). Plain remux
     # keeps an empty suffix so HLS→MP4 becomes FolderName.mp4, not index_conv.
     _ = out_ext
@@ -1095,10 +1141,15 @@ def _video_encode_args(encoder: str, src_codec: str = "", out_ext: str = "mp4") 
     return _fps30_video_encode_args(src_codec)
 
 
-def _vf_args(target_fps: int | None = None, scale: int = 0) -> list[str]:
+def _vf_args(target_fps: int | None = None, scale: int = 0, rotate: int = 0) -> list[str]:
     filters: list[str] = []
     if target_fps:
         filters.append(f"fps={int(target_fps)}")
+    rot = normalize_rotate(rotate)
+    if rot == 90:
+        filters.append("transpose=1")
+    elif rot == -90:
+        filters.append("transpose=2")
     if scale:
         filters.append(f"scale=-2:{int(scale)}")
     if not filters:
@@ -1106,11 +1157,15 @@ def _vf_args(target_fps: int | None = None, scale: int = 0) -> list[str]:
     return ["-vf", ",".join(filters)]
 
 
-def _container_tail(out_ext: str) -> list[str]:
+def _container_tail(out_ext: str, *, clear_rotate: bool = False) -> list[str]:
     ext = (out_ext or "mp4").lstrip(".").lower()
+    args: list[str] = []
+    if clear_rotate:
+        # Drop inherited display-rotation tags so players use the new WxH.
+        args.extend(["-metadata:s:v:0", "rotate=0"])
     if ext in {"mp4", "mov"}:
-        return ["-movflags", "+faststart"]
-    return []
+        args.extend(["-movflags", "+faststart"])
+    return args
 
 
 def _audio_reencode_args(out_ext: str, audio_encoder: str = "auto") -> list[str]:
@@ -1215,17 +1270,25 @@ def _run_ffmpeg_transcode(
     out_ext: str = "mp4",
     target_fps: int | None = None,
     scale: int = 0,
+    rotate: int = 0,
     src_ext: str = "",
     force_reencode: bool = False,
 ) -> tuple[bool, str]:
-    vf = _vf_args(target_fps, scale)
+    rot = normalize_rotate(rotate)
+    vf = _vf_args(target_fps, scale, rot)
     audio_enc = normalize_audio_encoder(audio_encoder)
     force_audio = audio_enc != "auto"
-    must_reencode = bool(vf) or force_reencode or normalize_video_encoder(encoder) != "auto"
+    # Rotate always needs a real video re-encode; never allow stream-copy remux.
+    must_reencode = (
+        bool(vf)
+        or bool(rot)
+        or force_reencode
+        or normalize_video_encoder(encoder) != "auto"
+    )
     if (out_ext or "").lstrip(".").lower() == "webm" and normalize_video_encoder(encoder) == "auto":
         must_reencode = True
     v_label, v_args = _video_encode_args(encoder, src_codec, out_ext)
-    container = _container_tail(out_ext)
+    container = _container_tail(out_ext, clear_rotate=bool(rot))
     audio_re = _audio_reencode_args(out_ext, audio_enc)
     a_label = {
         "auto": "原音频",
@@ -1274,12 +1337,14 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
         job = (STATE.get("convert_jobs") or {}).get(job_id) or {}
         requested_fps = job.get("target_fps")
         requested_scale = int(job.get("scale") or 0)
+        rotate = normalize_rotate(job.get("rotate"))
         requested_ext = job.get("out_ext") or ""
         requested_encoder = job.get("video_encoder") or "auto"
         requested_audio = job.get("audio_encoder") or "auto"
     log(
         f"[转换] 开始 job={job_id} vid={vid} fps={requested_fps or '-'} "
-        f"scale={requested_scale or 0} ext={requested_ext or '-'} "
+        f"scale={requested_scale or 0} rotate={rotate} "
+        f"ext={requested_ext or '-'} "
         f"encoder={requested_encoder} audio={requested_audio}"
     )
     try:
@@ -1332,6 +1397,7 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
                     include_video_meta=True,
                 )
         fps = info.get("fps") if info.get("fps") is not None else item.get("fps")
+        width = info.get("width") or item.get("width")
         height = info.get("height") or item.get("height")
         video_codec = info.get("video_codec") or item.get("video_codec") or ""
         target = None
@@ -1345,7 +1411,11 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
                     percent=0,
                 )
                 return
-        scale = normalize_scale(requested_scale, height)
+        # After 90° rotate, old width becomes the new height for scale gating.
+        scale_ref_height = height
+        if rotate and width is not None:
+            scale_ref_height = width
+        scale = normalize_scale(requested_scale, scale_ref_height)
         if requested_scale in (720, 1080) and not scale:
             _convert_job_update(
                 job_id,
@@ -1371,6 +1441,7 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
             scale=scale,
             out_ext=out_ext,
             audio_encoder=audio_encoder,
+            rotate=rotate,
         )
         src_name = _transcode_output_base_name(item, src)
         out_stem = f"{src_name}_{suffix}" if suffix else src_name
@@ -1383,12 +1454,16 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
         if not _path_under_root(out_path, item_root):
             _convert_job_update(job_id, status="error", msg="输出路径非法", percent=0)
             return
-        force_reencode = src_ext in RM_EXTS
+        force_reencode = src_ext in RM_EXTS or bool(rotate)
         msg_bits = []
         if target:
             msg_bits.append(f"{int(round(float(fps))) if fps else '?'}→{target}fps")
         if scale:
             msg_bits.append(f"{scale}p")
+        if rotate == 90:
+            msg_bits.append("顺时针90°")
+        elif rotate == -90:
+            msg_bits.append("逆时针90°")
         msg_bits.append(out_ext)
         if audio_encoder != "auto":
             msg_bits.append({
@@ -1404,6 +1479,7 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
             out_path=str(out_path),
             out_ext=out_ext,
             audio_encoder=audio_encoder,
+            rotate=rotate,
         )
         ok, msg = _run_ffmpeg_transcode(
             job_id,
@@ -1417,6 +1493,7 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
             out_ext=out_ext,
             target_fps=target,
             scale=scale,
+            rotate=rotate,
             src_ext=src_ext,
             force_reencode=force_reencode,
         )

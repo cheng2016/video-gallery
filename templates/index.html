@@ -1904,6 +1904,13 @@
             <option value="720">720p</option>
           </select>
         </label>
+        <label class="convert-field">方向
+          <select id="transcodeRotate" title="整段旋转（不裁切）">
+            <option value="0">不旋转</option>
+            <option value="90">顺时针 90°</option>
+            <option value="-90">逆时针 90°</option>
+          </select>
+        </label>
         <label class="convert-field">画面编码
           <select id="transcodeEncoder" title="画面编码">
             <option value="auto">原格式</option>
@@ -2387,11 +2394,18 @@
       "play_progress_skipped",
       "play_progress_error",
       "history_loaded",
+      // 播放卡住诊断：未开完整日志也上传（player_sample 另受每秒一条限制）。
+      "player_source_set",
+      "player_media_event",
+      "player_sample",
+      "player_resume_seek",
+      "player_current_time_set",
     ]);
     const CLIENT_LOG_LOOP_EVENTS = new Set([
       // High-frequency ticks that are still useful (rate-limited). Layout
       // geometry dumps (filter_layout / sticky_layout / scroll_tick) are gone.
       "play_progress_saved",
+      "player_sample",
     ]);
     const clientLogLastSent = new Map();
 
@@ -2453,7 +2467,8 @@
       if (!important && CLIENT_LOG_LOOP_EVENTS.has(eventName)) {
         const now = Date.now();
         const previous = clientLogLastSent.get(eventName) || 0;
-        if (now - previous < 1000) return;
+        // 留 50ms 余量：1000ms 定时采样有抖动，严格 1000 会隔一条丢一条。
+        if (now - previous < 950) return;
         clientLogLastSent.set(eventName, now);
       }
       const payload = {
@@ -3010,6 +3025,10 @@
       paintPlayerInfoTip();
       updateFixAudioButton(info);
       updatePlayerConvertUi(info);
+      const video = $("player");
+      if (video && currentPlayId && needsBrowserCompatStream(currentPlayMeta) && video.videoWidth === 0) {
+        switchPlayerToCompatStream(video, currentPlayId, "probe_hevc");
+      }
     }
 
     function startProbePoll(id, root) {
@@ -8013,12 +8032,95 @@
     let playProgressTimer = 0;
     let probePollTimer = 0;
 
-    function playbackQuery(root) {
+    function playbackQuery(root, extra) {
       const params = new URLSearchParams();
       if (root) params.set("root", root);
       if (currentOperationId) params.set("op", currentOperationId);
+      if (extra && extra.compat) params.set("compat", "1");
       const query = params.toString();
       return query ? ("?" + query) : "";
+    }
+
+    function isHevcCodec(codec) {
+      return /^(hevc|h265|hev1|hvc1)$/i.test(String(codec || "").trim());
+    }
+
+    function browserCanPlayHevc() {
+      try {
+        const probe = document.createElement("video");
+        return !!(
+          probe.canPlayType('video/mp4; codecs="hvc1.1.6.L120.B0"')
+          || probe.canPlayType('video/mp4; codecs="hev1.1.6.L120.B0"')
+        );
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function needsBrowserCompatStream(extra) {
+      const codec = (extra && extra.video_codec) || (currentPlayMeta && currentPlayMeta.video_codec) || "";
+      return isHevcCodec(codec) && !browserCanPlayHevc();
+    }
+
+    function showCompatHint() {
+      // 服务端要整片转完才返回数据，先告诉用户在等什么。
+      $("modalInfo").textContent = "H.265 视频正在转成网页可播格式，首次播放需要等待…";
+      $("player").addEventListener("loadedmetadata", paintPlayerInfoTip, { once: true });
+    }
+
+    function switchPlayerToCompatStream(video, id, reason) {
+      if (!video || !id || !state.hasFfmpeg) return false;
+      if (currentPlayKind === "m3u8" || currentPlayKind === "ts_set") return false;
+      if (!isHevcCodec(currentPlayMeta && currentPlayMeta.video_codec)) return false;
+      if (video.dataset.compatTried === id) return false;
+      video.dataset.compatTried = id;
+      const rootQ = playbackQuery((currentPlayMeta && currentPlayMeta.root) || "", { compat: true });
+      clientLog("player_compat_fallback", {
+        video_id: id,
+        reason: reason || "hevc",
+        video_codec: (currentPlayMeta && currentPlayMeta.video_codec) || "",
+        video_width: video.videoWidth || 0,
+        current_time: Number(video.currentTime || 0).toFixed(2),
+      }, "WARN", currentOperationId);
+      const prevTime = Number(video.currentTime || 0);
+      playerDiagStart(video, id, "stream_compat");
+      showCompatHint();
+      video.src = "/stream/" + id + rootQ;
+      clientLog("player_source_set", {
+        video_id: id,
+        source: "stream_compat",
+        url: video.src,
+        caller: "switchPlayerToCompatStream",
+        reason: reason || "hevc",
+        prev_time: Number(prevTime.toFixed(3)),
+      }, "INFO", currentOperationId);
+      resumePlayback(video, id);
+      video.play().catch((err) => {
+        clientLog("player_play_rejected", {
+          ...mediaErrorFields(video),
+          reason: String(err),
+        }, "WARN", currentOperationId);
+      });
+      return true;
+    }
+
+    function armHevcCompatFallback(video, id) {
+      if (!video || !id) return;
+      const codec = (currentPlayMeta && currentPlayMeta.video_codec) || "";
+      if (!isHevcCodec(codec) && !(currentPlayMeta && currentPlayMeta.probe_pending)) return;
+      const check = () => {
+        if (currentPlayId !== id || !video) return;
+        if (video.dataset.compatTried === id) return;
+        const hevc = isHevcCodec((currentPlayMeta && currentPlayMeta.video_codec) || codec);
+        if (!hevc) return;
+        if (video.videoWidth > 0) return;
+        if (video.error || (!video.paused && video.readyState >= 2 && video.videoWidth === 0)) {
+          switchPlayerToCompatStream(video, id, video.error ? "error" : "no_picture");
+        }
+      };
+      video.addEventListener("loadeddata", check, { once: true });
+      video.addEventListener("error", check, { once: true });
+      setTimeout(check, 900);
     }
 
     function mediaErrorFields(video) {
@@ -8040,6 +8142,126 @@
     playerForDiagnostics.addEventListener("error", () => {
       clientLog("player_error", mediaErrorFields(playerForDiagnostics), "ERROR", currentOperationId);
     });
+
+    // 卡住诊断：媒体事件 + 每秒采样 + 续播 seek 目标，用于判断"播放中但不前进"的根因。
+    // 字段名不用 elapsed_ms（clientLog 会丢弃 <200ms 的非核心事件）。
+    const PLAYER_MEDIA_EVENTS = [
+      "loadstart", "loadedmetadata", "loadeddata", "canplay", "canplaythrough",
+      "play", "playing", "pause", "waiting", "stalled", "suspend",
+      "seeking", "seeked", "ended", "emptied", "ratechange",
+    ];
+    const PLAYER_SAMPLE_MS = 1000;
+    let playerDiag = null;
+
+    function playerBufferedText(video) {
+      try {
+        const b = video && video.buffered;
+        if (!b || !b.length) return "";
+        const parts = [];
+        for (let i = 0; i < b.length && i < 6; i++) {
+          parts.push(b.start(i).toFixed(2) + "-" + b.end(i).toFixed(2));
+        }
+        return parts.join(",");
+      } catch (_) {
+        return "";
+      }
+    }
+
+    function playerSnapshot(video) {
+      const v = video || $("player");
+      let q = null;
+      try { q = v && v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null; } catch (_) {}
+      const src = v ? String(v.currentSrc || v.src || "") : "";
+      const dur = v && Number.isFinite(v.duration) ? Number(v.duration.toFixed(3)) : "";
+      return {
+        video_id: currentPlayId,
+        src_kind: /[?&]compat=/.test(src) ? "stream_compat" : (src ? "stream" : ""),
+        current_time: v ? Number(Number(v.currentTime || 0).toFixed(3)) : 0,
+        duration: dur,
+        paused: v ? !!v.paused : true,
+        seeking: v ? !!v.seeking : false,
+        ended: v ? !!v.ended : false,
+        ready_state: v ? v.readyState : "",
+        network_state: v ? v.networkState : "",
+        playback_rate: v ? v.playbackRate : "",
+        muted: v ? !!v.muted : false,
+        video_width: v ? v.videoWidth : 0,
+        video_height: v ? v.videoHeight : 0,
+        buffered: playerBufferedText(v),
+        decoded_frames: q ? q.totalVideoFrames - q.droppedVideoFrames : "",
+        dropped_frames: q ? q.droppedVideoFrames : "",
+        total_frames: q ? q.totalVideoFrames : "",
+        hidden: !!document.hidden,
+        error_code: v && v.error ? v.error.code : "",
+        resume_target: playerDiag && playerDiag.resumeTarget !== null ? playerDiag.resumeTarget : "",
+        since_open_ms: playerDiag ? Math.round(performance.now() - playerDiag.openedAt) : "",
+      };
+    }
+
+    function playerDiagStop(reason) {
+      const d = playerDiag;
+      if (!d) return;
+      playerDiag = null;
+      if (d.timer) clearInterval(d.timer);
+      for (const [name, fn] of d.handlers) d.video.removeEventListener(name, fn);
+      d.video.removeEventListener("timeupdate", d.onTimeupdate);
+      d.stopReason = reason || "";
+    }
+
+    function playerDiagStart(video, id, source) {
+      const keepOpenedAt = playerDiag && playerDiag.id === id ? playerDiag.openedAt : 0;
+      const keepResume = playerDiag && playerDiag.id === id ? playerDiag.resumeTarget : null;
+      playerDiagStop("restart");
+      if (!video || !id) return;
+      const d = {
+        video,
+        id,
+        source: source || "stream",
+        openedAt: keepOpenedAt || performance.now(),
+        resumeTarget: keepResume,
+        timeupdateCount: 0,
+        handlers: [],
+        timer: 0,
+        onTimeupdate: null,
+      };
+      d.onTimeupdate = () => { d.timeupdateCount += 1; };
+      video.addEventListener("timeupdate", d.onTimeupdate);
+      for (const name of PLAYER_MEDIA_EVENTS) {
+        const fn = () => {
+          if (playerDiag !== d) return;
+          clientLog("player_media_event", {
+            media_event: name,
+            ...playerSnapshot(video),
+          }, "INFO", currentOperationId);
+        };
+        video.addEventListener(name, fn);
+        d.handlers.push([name, fn]);
+      }
+      d.timer = setInterval(() => {
+        if (playerDiag !== d || currentPlayId !== id) return;
+        const count = d.timeupdateCount;
+        d.timeupdateCount = 0;
+        if (video.paused && !video.seeking) return;
+        clientLog("player_sample", {
+          ...playerSnapshot(video),
+          timeupdate_count: count,
+        }, "INFO", currentOperationId);
+      }, PLAYER_SAMPLE_MS);
+      playerDiag = d;
+    }
+
+    // 所有对播放器 currentTime 的写入都走这里，带 caller 便于排查二次 seek 冲突。
+    function setPlayerCurrentTime(video, t, caller) {
+      clientLog("player_current_time_set", {
+        caller: caller || "unknown",
+        target: Number(Number(t || 0).toFixed(3)),
+        from_time: Number(Number(video.currentTime || 0).toFixed(3)),
+        ready_state: video.readyState,
+        paused: !!video.paused,
+        video_id: currentPlayId,
+      }, "INFO", currentOperationId);
+      video.currentTime = t;
+    }
 
     function destroyHls() {
       hlsRequestSeq += 1;
@@ -8065,6 +8287,7 @@
           source: "ts_segment",
           segment_index: i,
           url: video.src,
+          caller: "playTsSetSequential",
         }, "INFO", currentOperationId);
         video.play().catch((err) => {
           clientLog("player_play_rejected", {
@@ -8108,6 +8331,12 @@
       // Native playback needs no library or external request.
       if (video.canPlayType("application/vnd.apple.mpegurl")) {
         video.src = url;
+        clientLog("player_source_set", {
+          video_id: currentPlayId,
+          source: "hls_native",
+          url: video.src,
+          caller: "playHls",
+        }, "INFO", currentOperationId);
         video.play().catch((err) => {
           clientLog("player_play_rejected", {
             ...mediaErrorFields(video),
@@ -8123,6 +8352,11 @@
         video.pause();
         video.removeAttribute("src");
         video.load();
+        clientLog("player_source_set", {
+          video_id: currentPlayId,
+          source: "cleared",
+          caller: "playHls",
+        }, "INFO", currentOperationId);
       }
       const requestSeq = hlsRequestSeq;
       const active = () => requestSeq === hlsRequestSeq && video.isConnected;
@@ -8166,7 +8400,15 @@
           if (data && data.fatal) failed();
         });
         hlsPlayer.loadSource(url);
-        if (active()) hlsPlayer.attachMedia(video);
+        if (active()) {
+          hlsPlayer.attachMedia(video);
+          clientLog("player_source_set", {
+            video_id: currentPlayId,
+            source: "hls_js",
+            url,
+            caller: "playHls",
+          }, "INFO", currentOperationId);
+        }
       } catch (_) {
         failed();
       }
@@ -8422,9 +8664,11 @@
       const sel = $("transcodeScale");
       if (!sel) return;
       const h = Number((extra && extra.height) || (currentPlayMeta && currentPlayMeta.height) || 0);
-      const allowed = Array.isArray(extra && extra.scale_choices)
+      const rotated = !!Number(($("transcodeRotate") && $("transcodeRotate").value) || 0);
+      const w = Number((extra && extra.width) || (currentPlayMeta && currentPlayMeta.width) || 0);
+      const allowed = !(rotated && w) && Array.isArray(extra && extra.scale_choices)
         ? extra.scale_choices.map(Number)
-        : [1080, 720].filter((s) => h > s + 8);
+        : [1080, 720].filter((s) => (rotated && w ? w : h) > s + 8);
       Array.from(sel.options).forEach((opt) => {
         const v = Number(opt.value);
         if (!v) {
@@ -8436,6 +8680,7 @@
       if (sel.options[sel.selectedIndex] && sel.options[sel.selectedIndex].disabled) sel.value = "0";
     }
 
+    $("transcodeRotate").addEventListener("change", () => fillTranscodeScale(currentPlayMeta));
     function fillTranscodeAudio(extra) {
       const sel = $("transcodeAudio");
       if (!sel) return;
@@ -8667,6 +8912,7 @@
       const targetFps = selectedTargetFps(srcFps) || 0;
       const outExt = ($("transcodeExt") && $("transcodeExt").value) || "mp4";
       const scale = Number(($("transcodeScale") && $("transcodeScale").value) || 0) || 0;
+      const rotate = Number(($("transcodeRotate") && $("transcodeRotate").value) || 0) || 0;
       const encoder = ($("transcodeEncoder") && $("transcodeEncoder").value) || "auto";
       const audioEncoder = ($("transcodeAudio") && $("transcodeAudio").value) || "auto";
       const fpsSel = $("transcodeFps");
@@ -8684,6 +8930,7 @@
         video_encoder: encoder,
         audio_encoder: audioEncoder,
         scale: scale,
+        rotate: rotate,
       };
       if (targetFps >= 1) body.target_fps = targetFps;
       try {
@@ -8814,11 +9061,22 @@
       video.onloadedmetadata = null;
       const t = getPlayProgress(id);
       if (!(t > 0)) return;
-      const seek = () => {
+      const seek = (phase) => {
         video.onloadedmetadata = null;
         try {
-          if (video.duration && t < video.duration - 2) {
-            video.currentTime = t;
+          const applied = !!(video.duration && t < video.duration - 2);
+          if (playerDiag && playerDiag.id === id && applied) playerDiag.resumeTarget = t;
+          clientLog("player_resume_seek", {
+            video_id: id,
+            target: t,
+            duration: Number.isFinite(video.duration) ? Number(video.duration.toFixed(3)) : "",
+            ready_state_at_seek: video.readyState,
+            paused_at_seek: !!video.paused,
+            applied,
+            seek_phase: phase === "loadedmetadata" ? "loadedmetadata" : "immediate",
+          }, "INFO", currentOperationId);
+          if (applied) {
+            setPlayerCurrentTime(video, t, "resumePlayback");
             const base = $("modalInfo").textContent || "";
             if (!base.includes("续播")) {
               const next = (base ? base + " · " : "") + `已从 ${formatResumeTime(t)} 续播`;
@@ -8828,8 +9086,8 @@
           }
         } catch (_) {}
       };
-      if (video.readyState >= 1) seek();
-      else video.onloadedmetadata = seek;
+      if (video.readyState >= 1) seek("immediate");
+      else video.onloadedmetadata = () => seek("loadedmetadata");
     }
 
     function openPlayer(id, name, meta, ext, kind, segCount, extra) {
@@ -8903,11 +9161,15 @@
       }
       $("modalTitle").textContent = name;
       paintPlayerInfoTip();
+      if ($("transcodeRotate")) $("transcodeRotate").value = "0";
       updatePlayerConvertUi({ ...(extra || {}), kind, ext });
       const video = $("player");
+      playerDiagStop("open");
+      playerDiagStart(video, id, kind || "stream");
       bindFpsMetaFromVideo(video);
       video.onended = null;
       video.onerror = () => {
+        if (switchPlayerToCompatStream(video, id, "error")) return;
         $("modalInfo").textContent =
           "浏览器播放失败。请点「系统播放器」用本地播放器打开" + (path ? "：\n" + path : "");
       };
@@ -8956,19 +9218,34 @@
         return;
       }
 
-      const rootQ = playbackQuery(currentPlayMeta.root);
+      const compat = needsBrowserCompatStream(extra);
+      const rootQ = playbackQuery(currentPlayMeta.root, { compat });
+      if (compat) {
+        video.dataset.compatTried = id;
+        showCompatHint();
+      } else {
+        delete video.dataset.compatTried;
+      }
       video.src = "/stream/" + id + rootQ;
       clientLog("player_source_set", {
         video_id: id,
-        source: "stream",
+        source: compat ? "stream_compat" : "stream",
         url: video.src,
+        video_codec: currentPlayMeta.video_codec || "",
+        caller: "openPlayer",
+        resume_progress: getPlayProgress(id),
       }, "INFO", currentOperationId);
       resumePlayback(video, id);
+      if (!compat) armHevcCompatFallback(video, id);
       video.play().catch((err) => {
         clientLog("player_play_rejected", {
           ...mediaErrorFields(video),
           reason: String(err),
         }, "WARN", currentOperationId);
+        // 自动播放被拦、切源中断等不算格式问题。
+        if (!compat && err && err.name === "NotSupportedError") {
+          switchPlayerToCompatStream(video, id, "play_rejected");
+        }
       });
     }
 
@@ -9082,6 +9359,8 @@
       if (chips) chips.innerHTML = "";
       video.onended = null;
       video.onloadedmetadata = null;
+      delete video.dataset.compatTried;
+      playerDiagStop("close");
       video.pause();
       video.removeAttribute("src");
       video.load();

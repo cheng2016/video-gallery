@@ -125,6 +125,7 @@ from vg.thumbs import (
     mark_thumbnail_failure,
     thumbnail_failure_is_current,
 )
+from vg.browser_play import ensure_browser_compat_mp4, wants_browser_compat
 from vg.streaming import _stream_file, rewrite_m3u8_for_proxy
 from vg.trash import move_to_trash
 from vg.util import (
@@ -1047,6 +1048,14 @@ _CLIENT_LOG_CORE_EVENTS = {
     "refresh_render_completed",
     "load_more_done",
 }
+# 播放卡住诊断事件：未开完整日志也要落盘（前端已限频）。
+_CLIENT_LOG_PLAYER_STALL_EVENTS = {
+    "player_media_event",
+    "player_sample",
+    "player_resume_seek",
+    "player_current_time_set",
+}
+_CLIENT_LOG_CORE_EVENTS |= _CLIENT_LOG_PLAYER_STALL_EVENTS | {"player_source_set"}
 _CLIENT_LOG_LAYOUT_NOISE = {
     "filter_layout",
     "sticky_layout",
@@ -1110,7 +1119,7 @@ def _ingest_client_action(data: object) -> tuple[str, int] | None:
         "player_opened",
         "player_closed",
         "player_source_set",
-    }:
+    } and event not in _CLIENT_LOG_PLAYER_STALL_EVENTS:
         diagnostic_aggregate("client_player_noise")
         return None
     # 客户端字段可能撞上已经作为关键字传入的名字（request_id、action）。改名再写日志。
@@ -3454,19 +3463,32 @@ def stream(vid: str):
         )
         abort(404)
     mime = mimetypes.guess_type(str(path))[0] or "video/mp4"
+    play_path = path
+    compat = wants_browser_compat(request.args.get("compat"))
+    if compat:
+        converted = ensure_browser_compat_mp4(
+            path,
+            video_codec=item.get("video_codec"),
+        )
+        if converted is not None:
+            play_path = converted
+            mime = "video/mp4"
     diagnostic_emit(
         "INFO",
         "stream_resolved",
         force=True,
         video_id=vid,
         path=path,
+        play_path=play_path,
         mime=mime,
         root=prefer_root,
         kind=item.get("kind"),
         ext=item.get("ext"),
+        compat=compat,
+        video_codec=item.get("video_codec") or "",
         operation_id=getattr(g, "_diag_operation_id", ""),
     )
-    return _stream_file(path, mime)
+    return _stream_file(play_path, mime)
 
 
 @app.route("/api/info/<vid>")

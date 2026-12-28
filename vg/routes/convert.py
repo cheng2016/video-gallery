@@ -12,6 +12,7 @@ from vg.convert import (
     convert_parallel_limit,
     enqueue_convert_job,
     list_convert_jobs,
+    normalize_rotate,
     normalize_scale,
     normalize_video_encoder,
     pump_convert_queue,
@@ -90,6 +91,7 @@ def register(
                 "target_fps": int(job.get("target_fps") or 0) or None,
                 "out_ext": job.get("out_ext") or "",
                 "scale": int(job.get("scale") or 0) or 0,
+                "rotate": int(job.get("rotate") or 0) or 0,
                 "video_encoder": job.get("video_encoder") or "",
             })
 
@@ -295,8 +297,13 @@ def register(
                     target_fps = int(round(float(target_raw)))
                 except (TypeError, ValueError):
                     return jsonify({"ok": False, "msg": "目标帧率无效"}), 400
+        rotate = normalize_rotate(body.get("rotate"))
         scale_raw = body.get("scale")
-        scale = normalize_scale(scale_raw, item.get("height"))
+        # After 90° rotate, old width becomes new height for scale gating.
+        scale_ref_height = item.get("height")
+        if rotate and item.get("width") is not None:
+            scale_ref_height = item.get("width")
+        scale = normalize_scale(scale_raw, scale_ref_height)
         if scale_raw in (720, 1080, "720", "1080") and not scale:
             return jsonify({"ok": False, "msg": "源画面已小于所选分辨率"}), 400
 
@@ -308,6 +315,7 @@ def register(
             target_fps=target_fps,
             out_ext=out_ext,
             scale=scale,
+            rotate=rotate,
             video_encoder=encoder,
             audio_encoder=audio_encoder,
         )
@@ -316,7 +324,7 @@ def register(
             msg = f"{msg}（{'；'.join(notes)}）"
         _log(
             f"[转换] 入队 ok={ok} job={job_id} vid={vid} ext={out_ext} "
-            f"fps={target_fps} scale={scale} encoder={encoder} "
+            f"fps={target_fps} scale={scale} rotate={rotate} encoder={encoder} "
             f"audio={audio_encoder} msg={msg}"
         )
         return jsonify({
@@ -328,6 +336,7 @@ def register(
             "out_ext": out_ext,
             "target_fps": target_fps,
             "scale": scale,
+            "rotate": rotate,
             "video_encoder": encoder,
             "audio_encoder": audio_encoder,
         })

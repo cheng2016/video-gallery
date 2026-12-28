@@ -377,7 +377,9 @@ class PlayerVideoMetaPersistTests(unittest.TestCase):
             _audio_reencode_args,
             _vf_args,
             _video_encode_args,
+            convert_kind_label,
             normalize_audio_encoder,
+            normalize_rotate,
             probe_ffmpeg_realmedia,
             resolve_audio_encoder_for_container,
             resolve_transcode_out_ext,
@@ -399,6 +401,51 @@ class PlayerVideoMetaPersistTests(unittest.TestCase):
         self.assertEqual(_vf_args(None, 1080), ["-vf", "scale=-2:1080"])
         self.assertEqual(_vf_args(24, 720), ["-vf", "fps=24,scale=-2:720"])
         self.assertEqual(_vf_args(None, 0), [])
+        self.assertEqual(_vf_args(None, 0, 90), ["-vf", "transpose=1"])
+        self.assertEqual(_vf_args(None, 0, -90), ["-vf", "transpose=2"])
+        self.assertEqual(
+            _vf_args(30, 1080, 90),
+            ["-vf", "fps=30,transpose=1,scale=-2:1080"],
+        )
+        self.assertEqual(
+            _vf_args(None, 720, -90),
+            ["-vf", "transpose=2,scale=-2:720"],
+        )
+        from vg.convert import _run_ffmpeg_transcode
+
+        with mock.patch("vg.convert._run_ffmpeg_attempts") as attempts:
+            attempts.return_value = (True, "ok")
+            _run_ffmpeg_transcode(
+                "job",
+                "ffmpeg",
+                ["-i", "in.mp4"],
+                Path("out.mp4"),
+                rotate=90,
+            )
+            labels = [a[0][0] for a in attempts.call_args.args[2]]
+            self.assertTrue(labels, "expected encode attempts")
+            self.assertFalse(any(str(label).startswith("封装") for label in labels))
+            vf_joined = " ".join(
+                str(x)
+                for _label, cmd in attempts.call_args.args[2]
+                for x in cmd
+            )
+            self.assertIn("transpose=1", vf_joined)
+            self.assertIn("rotate=0", vf_joined)
+        self.assertEqual(normalize_rotate(90), 90)
+        self.assertEqual(normalize_rotate("cw"), 90)
+        self.assertEqual(normalize_rotate("ccw"), -90)
+        self.assertEqual(normalize_rotate(270), -90)
+        self.assertEqual(normalize_rotate(0), 0)
+        self.assertEqual(normalize_rotate("bogus"), 0)
+        self.assertIn(
+            "顺时针90°",
+            convert_kind_label({"kind": "transcode", "rotate": 90, "out_ext": "mp4"}),
+        )
+        self.assertIn(
+            "逆时针90°",
+            convert_kind_label({"kind": "transcode", "rotate": -90, "out_ext": "mp4"}),
+        )
         ext, note = resolve_transcode_out_ext("webm", {"ext": ".mkv"}, "h264")
         self.assertEqual(ext, "mkv")
         self.assertIn("MKV", note)
@@ -425,9 +472,11 @@ class UiFpsControlsTests(unittest.TestCase):
         self.assertIn('id="transcodeExt"', html)
         self.assertIn('id="transcodeFps"', html)
         self.assertIn('id="transcodeScale"', html)
+        self.assertIn('id="transcodeRotate"', html)
         self.assertIn('id="transcodeEncoder"', html)
         self.assertIn('id="transcodeAudio"', html)
         self.assertIn('id="btnStartTranscode"', html)
+        self.assertIn("rotate:", html)
         self.assertIn("audio_encoder", html)
         self.assertIn("fillTranscodeAudio", html)
         self.assertIn('id="btnConvertToggle"', html)
@@ -524,6 +573,50 @@ class TranscodeApiTests(unittest.TestCase):
             STATE["root"] = prev_root
             STATE["convert_jobs"] = prev_jobs
 
+    def test_rotate_enqueued_on_landscape(self) -> None:
+        from vg import web
+        from vg.catalog_repository import catalog_repository
+        from vg.state import STATE
+
+        vid = "c" * 16
+        item = {
+            "id": vid,
+            "ext": ".mp4",
+            "name": "wide.mp4",
+            "fps": 30,
+            "width": 1920,
+            "height": 1080,
+            "_lib_root": r"D:\lib",
+        }
+        prev_ff = STATE.get("ffmpeg")
+        prev_root = STATE.get("root")
+        prev_jobs = STATE.get("convert_jobs")
+        try:
+            STATE["ffmpeg"] = "ffmpeg"
+            STATE["root"] = r"D:\lib"
+            STATE["convert_jobs"] = {}
+            with mock.patch.object(catalog_repository, "find_video", return_value=item), mock.patch.object(
+                catalog_repository, "mounted_roots", return_value=[r"D:\lib"]
+            ), mock.patch("vg.convert.pump_convert_queue"):
+                resp = web.app.test_client().post(
+                    f"/api/transcode/{vid}?root=D%3A%5Clib",
+                    json={"out_ext": "mp4", "rotate": 90, "scale": 1080},
+                )
+            data = resp.get_json()
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(data.get("ok"))
+            self.assertTrue(data.get("job_id"))
+            self.assertEqual(data.get("rotate"), 90)
+            # Landscape 1920x1080 rotated → new height 1920, so 1080p scale stays.
+            self.assertEqual(data.get("scale"), 1080)
+            job = STATE["convert_jobs"].get(data["job_id"]) or {}
+            self.assertEqual(job.get("rotate"), 90)
+            self.assertEqual(job.get("scale"), 1080)
+        finally:
+            STATE["ffmpeg"] = prev_ff
+            STATE["root"] = prev_root
+            STATE["convert_jobs"] = prev_jobs
+
 
 class TranscodeNamingTests(unittest.TestCase):
     def test_hls_index_uses_parent_folder(self) -> None:
@@ -562,6 +655,22 @@ class TranscodeNamingTests(unittest.TestCase):
                 encoder="h264", target_fps=30, scale=1080, out_ext="mp4"
             ),
             "h264_1080p_30fps",
+        )
+        self.assertEqual(
+            _transcode_stem_suffix(
+                encoder="auto", target_fps=None, scale=0, out_ext="mp4", rotate=90
+            ),
+            "cw",
+        )
+        self.assertEqual(
+            _transcode_stem_suffix(
+                encoder="h264",
+                target_fps=None,
+                scale=1080,
+                out_ext="mp4",
+                rotate=-90,
+            ),
+            "h264_1080p_ccw",
         )
 
     def test_hls_under_generic_ts_folder_uses_grandparent(self) -> None:

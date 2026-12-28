@@ -31,10 +31,15 @@ class FrontendMediaTests(unittest.TestCase):
         self.assertNotIn('<script src="https://cdn.jsdelivr.net/npm/hls.js', self.page)
         self.run_js([
             ("let hlsPlayer =", "function playbackQuery("),
+            ("function setPlayerCurrentTime(", "function destroyHls("),
             ("function destroyHls(", "function stopConvertPoll("),
             ("function formatResumeTime(", "function openPlayer("),
         ], r"""
 globalThis.window = {};
+globalThis.clientLog = () => {};
+globalThis.currentPlayId = "last";
+globalThis.currentOperationId = "";
+globalThis.playerDiag = null;
 const scripts = [], attached = [], timers = new Set();
 globalThis.document = {
   createElement() { return {remove() { this.removed = true; }}; },
