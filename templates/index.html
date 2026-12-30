@@ -1779,6 +1779,178 @@
     }
     .vg-toast.show { opacity: 1; transform: none; }
     .vg-toast.err { border-color: var(--danger); color: #ffd6d6; }
+
+    /* ============ 动效系统：全站只用这一套曲线和节奏 ============ */
+    :root {
+      --ease: cubic-bezier(.32, .72, 0, 1);      /* 进场、移动 */
+      --ease-exit: cubic-bezier(.4, 0, .6, 1);   /* 退场 */
+      --t-press: 60ms;
+      --t-fast: 180ms;
+      --t-base: 280ms;
+      --t-exit: 160ms;
+      --vg-move: 1;                              /* 减少动态效果时置 0 */
+    }
+
+    /* 悬停 / 选中 / 禁用：颜色渐变；按下：立即下沉，松手回弹 */
+    .btn, .tag, .menu-toggle, .modal-close, .aside-hide, .sidebar-show,
+    .continue-chip, button.media-row-btn, .scope-filter-btn, .scope-options > summary {
+      transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
+        color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease),
+        opacity var(--t-fast) var(--ease), scale var(--t-fast) var(--ease);
+    }
+    .btn:active:not(:disabled), .tag:active, .menu-toggle:active, .modal-close:active, .aside-hide:active,
+    .sidebar-show:active, .scope-filter-btn:active, .scope-options > summary:active {
+      scale: .96; transition-duration: var(--t-press);
+    }
+    .continue-chip:active, button.media-row-btn:active { scale: .98; transition-duration: var(--t-press); }
+    /* 短暂禁用（刷新、轮询）不闪灰 */
+    .btn:disabled { transition-delay: .2s; }
+    .channel-item, .tree-item, .lib-nav-item, .settings-option, .settings-link, .queue-candidate,
+    .workspace-modal .media-row, .queue-task, .convert-field select, .convert-field input, .drive-bar select {
+      transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
+        color var(--t-fast) var(--ease), opacity var(--t-fast) var(--ease);
+    }
+    .channel-item:active, .tree-item:active { background: rgba(255,255,255,0.09); transition-duration: var(--t-press); }
+    .history-entry { transition: border-color var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease), scale var(--t-fast) var(--ease); }
+    .history-entry:active { scale: .99; transition-duration: var(--t-press); }
+    .history-play-action { transition: color var(--t-fast) var(--ease); }
+    .search-wrap { transition: max-width var(--t-base) var(--ease); }
+    .search-wrap input { transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-base) var(--ease), background-color var(--t-fast) var(--ease); }
+
+    .card { transition: border-color var(--t-fast) var(--ease), transform var(--t-base) var(--ease), scale var(--t-fast) var(--ease); }
+    .card:active { scale: .98; transition-duration: var(--t-press); }
+    .thumb .play { transition: opacity var(--t-fast) var(--ease); }
+    .play-icon { scale: .85; transition: scale var(--t-base) var(--ease); }
+    .card:hover .play-icon { scale: 1; }
+    @media (hover: none) {
+      .card:hover { transform: none; border-color: transparent; }
+    }
+    .scope-options-caret { transition: rotate var(--t-base) var(--ease); }
+    .scope-options[open] .scope-options-caret { transform: none; rotate: 180deg; }
+
+    /* 这些数字会不停变化，等宽避免按钮抖动 */
+    #queueBtn, #btnStartTranscode, #countLabel, .channel-item .badge, .tag .tag-n,
+    .convert-progress { font-variant-numeric: tabular-nums; }
+
+    /* 通用进场：面板每次从 display:none 出现时重新播放 */
+    @keyframes vg-rise { from { opacity: 0; translate: 0 calc(var(--vg-move) * 6px); } }
+    @keyframes vg-drop { from { opacity: 0; translate: 0 calc(var(--vg-move) * -6px); scale: calc(1 - var(--vg-move) * .03); } }
+    @keyframes vg-fade { from { opacity: 0; } }
+    @keyframes vg-from-right { from { opacity: 0; translate: calc(var(--vg-move) * 16px) 0; } }
+    .convert-panel:not(.hidden), .cover-panel, .tree-panel.open { animation: vg-rise var(--t-base) var(--ease); }
+    /* 会被轮询整段重绘的元素（筛选行、播放页标签）不挂进场动画，否则会反复闪 */
+    .empty, .sidebar-show, #btnExcerptOpen, #btnCancelTranscode,
+    #btnCancelExcerpt, #btnFixAudio { animation: vg-fade var(--t-base) var(--ease); }
+    #queuePicker:not([hidden]), #queuePickerToolbar:not([hidden]), #queuePickerActions:not([hidden]) { animation: vg-from-right var(--t-base) var(--ease); }
+
+    /* 排序与视图菜单：从按钮处展开，原处收回 */
+    .scope-options-popover { transform-origin: top right; }
+    .scope-options[open] .scope-options-popover { animation: vg-drop var(--t-fast) var(--ease); }
+    .scope-options::details-content { opacity: 0; transition: opacity var(--t-exit) var(--ease-exit), content-visibility var(--t-exit) allow-discrete; }
+    .scope-options[open]::details-content { opacity: 1; }
+
+    /* 吸顶时面包屑与筛选行交叉淡换 */
+    .scope-sticky .crumb, .sticky-filter-row {
+      transition: opacity var(--t-fast) var(--ease), translate var(--t-fast) var(--ease), visibility var(--t-fast);
+    }
+    .sticky-filter-row { opacity: 0; translate: 0 calc(var(--vg-move) * 6px); }
+    .scope-sticky.is-stuck.has-filter-row .sticky-filter-row { opacity: 1; translate: 0 0; }
+    .scope-sticky.is-stuck.has-filter-row .crumb { opacity: 0; translate: 0 calc(var(--vg-move) * -6px); }
+
+    /* 弹窗：从点击处放大出现，原路收回 */
+    .modal {
+      opacity: 0; pointer-events: none;
+      transition: opacity var(--t-exit) var(--ease-exit), display var(--t-exit) allow-discrete;
+    }
+    .modal.open { opacity: 1; pointer-events: auto; transition-duration: var(--t-base); transition-timing-function: var(--ease); }
+    .modal > .workspace-panel, .modal > .settings-panel, .modal > .player-wrap, .modal > #seriesModalList {
+      scale: calc(1 - var(--vg-move) * .04);
+      transition: scale var(--t-exit) var(--ease-exit);
+    }
+    .modal.open > .workspace-panel, .modal.open > .settings-panel, .modal.open > .player-wrap, .modal.open > #seriesModalList {
+      scale: 1; transition: scale var(--t-base) var(--ease);
+    }
+    @starting-style {
+      .modal.open { opacity: 0; }
+      .modal.open > .workspace-panel, .modal.open > .settings-panel, .modal.open > #seriesModalList { scale: calc(1 - var(--vg-move) * .06); }
+      .modal.open > .player-wrap { scale: calc(1 - var(--vg-move) * .12); }
+    }
+
+    /* 分段控件：选中底块滑到新位置 */
+    .workspace-tabs { position: relative; }
+    .workspace-tabs .btn { position: relative; z-index: 1; }
+    .workspace-tabs .tab-ink {
+      position: absolute; left: 0; top: 0; border-radius: 8px; pointer-events: none;
+      background: #18353b; box-shadow: inset 0 0 0 1px #245158;
+      transition: translate var(--t-base) var(--ease), width var(--t-base) var(--ease), height var(--t-base) var(--ease);
+    }
+    .workspace-tabs.has-ink .btn.primary { background: transparent; border-color: transparent; }
+
+    /* 设置里的勾选：勾和圆点长出来 */
+    .settings-option input {
+      transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
+        box-shadow var(--t-base) var(--ease), background-size var(--t-base) cubic-bezier(.34, 1.4, .64, 1), scale var(--t-fast) var(--ease);
+    }
+    .settings-option input[type="checkbox"] {
+      background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path fill='none' stroke='%23041016' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='M3.5 8.2 6.6 11.2 12.5 4.8'/></svg>");
+      background-size: 0 0; background-position: center; background-repeat: no-repeat;
+    }
+    .settings-option input[type="checkbox"]:checked { background-size: 12px 12px; }
+    .settings-option input[type="radio"] { box-shadow: inset 0 0 0 9px #121820; }
+    .settings-option input[type="radio"]:checked { box-shadow: inset 0 0 0 3px #121820; }
+    .settings-option:active input { scale: .9; }
+
+    /* 等待反馈：超过 200ms 才出现，快请求不闪 */
+    @keyframes vg-spin { to { rotate: 360deg; } }
+    .card.is-opening .thumb::after, .continue-chip.is-opening .media-row-thumb::after {
+      content: ""; position: absolute; left: calc(50% - 11px); top: calc(50% - 11px); width: 22px; height: 22px; z-index: 3;
+      border: 2px solid rgba(255,255,255,.3); border-top-color: #fff; border-radius: 50%;
+      background: rgba(0,0,0,.55); box-shadow: 0 0 0 7px rgba(0,0,0,.55);
+      animation: vg-fade var(--t-fast) .2s backwards, vg-spin .8s linear infinite;
+    }
+    #coverPanel[aria-busy="true"]::after {
+      content: ""; width: 16px; height: 16px; border: 2px solid #245158; border-top-color: var(--accent); border-radius: 50%;
+      animation: vg-fade var(--t-fast) .2s backwards, vg-spin .8s linear infinite;
+    }
+
+    /* 操作成功：按钮文字原位换成一个画出来的勾，宽度不变 */
+    .btn.is-done { position: relative; color: transparent !important; }
+    .btn.is-done::after {
+      content: ""; position: absolute; left: 50%; top: 50%; width: 12px; height: 6px;
+      border: solid var(--accent); border-width: 0 0 2px 2px; translate: -50% -70%; rotate: -45deg;
+      animation: vg-check var(--t-base) var(--ease);
+    }
+    @keyframes vg-check { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 -4px 0); } }
+
+    /* 侧栏：布局一次到位，侧栏本身滑入滑出，可随时反向 */
+    .main { position: relative; }
+    @media (min-width: 901px) {
+      aside { transition: transform var(--t-base) var(--ease), visibility var(--t-base); }
+      aside.collapsed, body.sidebar-hidden aside {
+        position: absolute; left: 0; top: 0; bottom: 0; width: var(--sidebar-w);
+        border-right: 1px solid var(--border); opacity: 1; transform: translateX(-100%); visibility: hidden;
+      }
+      .sidebar-show { top: 13px; }
+    }
+    @media (max-width: 900px) {
+      aside { top: 0; transition: transform var(--t-base) var(--ease), visibility var(--t-base); visibility: hidden; }
+      aside.open { visibility: visible; }
+    }
+
+    .vg-toast { transition: opacity var(--t-fast) var(--ease), transform var(--t-base) var(--ease); }
+    .scan-fill { transition: width .4s linear, background-color var(--t-fast) var(--ease); }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root { --vg-move: 0; }
+      *, *::before, *::after {
+        transition-property: opacity, color, background-color, border-color, visibility, display, content-visibility !important;
+      }
+      .card:hover { transform: none; }
+      .btn:active, .tag:active, .card:active { scale: 1 !important; }
+      .card.is-opening .thumb::after,
+      .continue-chip.is-opening .media-row-thumb::after, #coverPanel[aria-busy="true"]::after { animation: none; }
+      .scan-panel.indeterminate .scan-fill { width: 100%; animation: vg-fade 1.4s ease-in-out infinite alternate; }
+    }
   </style>
 </head>
 <body>
@@ -2302,6 +2474,254 @@
         }
       }, 2000);
     });
+  })();
+  </script>
+  <script>
+  // 动效系统。只改 opacity / translate / scale（分段控件底块和进度条除外）。
+  // 曲线和时长与样式表里的 --ease / --t-* 保持一致。
+  const Motion = (() => {
+    const EASE = "cubic-bezier(.32,.72,0,1)";
+    const FAST = 180, BASE = 280, EXIT = 160;
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const can = typeof Element.prototype.animate === "function";
+    const byId = (id) => document.getElementById(id);
+
+    function run(el, from, duration) {
+      if (!can || !el) return null;
+      if (reduce.matches) {
+        if (!("opacity" in from)) return null;
+        from = { opacity: from.opacity };
+      }
+      return el.animate([{ ...from, offset: 0 }], { duration: duration || FAST, easing: EASE });
+    }
+
+    function enter(el, y) {
+      run(el, { opacity: 0, translate: `0 ${y == null ? 6 : y}px` }, BASE);
+    }
+
+    const onScreen = (r) => r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+    const cardKey = (el) => `${el.dataset.root || ""}|${el.dataset.id || ""}`;
+
+    function ghost(node, rect, parentClass, host) {
+      const wrap = document.createElement("div");
+      const copy = node.cloneNode(true);
+      wrap.className = parentClass || "";
+      wrap.setAttribute("aria-hidden", "true");
+      wrap.style.cssText = `position:fixed;left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px;`
+        + "margin:0;padding:0;border:0;background:none;display:block;pointer-events:none;z-index:101;overflow:visible";
+      copy.hidden = false;
+      copy.style.width = `${rect.width}px`;
+      copy.style.height = `${rect.height}px`;
+      copy.style.margin = "0";
+      if (copy.style.display === "none") copy.style.display = "";
+      copy.removeAttribute("id");
+      copy.querySelectorAll("[id]").forEach((el) => el.removeAttribute("id"));
+      wrap.appendChild(copy);
+      host.appendChild(wrap);
+      const done = () => wrap.remove();
+      const anim = wrap.animate(
+        [{ opacity: 1, scale: 1 }, { opacity: 0, scale: reduce.matches ? 1 : 0.96 }],
+        { duration: EXIT, easing: "ease-out", fill: "forwards" });
+      anim.onfinish = done;
+      anim.oncancel = done;
+      setTimeout(done, EXIT + 100);
+    }
+
+    // 改 DOM 之前调用，改完后调用返回值：留下的滑过去，新增的淡入，删掉的淡出。
+    // 进行中的动画计入旧位置，所以连续操作能从当前画面接着走。
+    function capture(root, selector, keyOf, opts) {
+      if (!can || !root || !root.getClientRects().length) return () => {};
+      const key = keyOf || ((el) => el);
+      const before = new Map();
+      for (const el of root.querySelectorAll(selector)) {
+        const rect = el.getBoundingClientRect();
+        if (onScreen(rect)) {
+          before.set(key(el), { el, rect, parentClass: el.parentNode.className });
+          if (before.size >= 80) break;
+        }
+      }
+      const o = opts || {};
+      return () => {
+        const nodes = [...root.querySelectorAll(selector)];
+        nodes.forEach((el) => el.getAnimations().forEach((a) => { if (a.id === "flip") a.cancel(); }));
+        const rects = nodes.map((el) => el.getBoundingClientRect());
+        let fresh = 0;
+        nodes.forEach((el, i) => {
+          const rect = rects[i];
+          const k = key(el);
+          const old = before.get(k);
+          // 被隐藏的元素留在 before 里，走下面的淡出。
+          if (old && !rect.width) return;
+          before.delete(k);
+          if (!old) {
+            if (o.enterNew !== false && onScreen(rect) && fresh++ < 40) enter(el, 4);
+            return;
+          }
+          if (reduce.matches || !rect.width || (!onScreen(rect) && !onScreen(old.rect))) return;
+          const dx = old.rect.left - rect.left;
+          const dy = old.rect.top - rect.top;
+          const sx = o.scale ? old.rect.width / rect.width : 1;
+          if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(sx - 1) < 0.01) return;
+          const from = { translate: `${dx}px ${dy}px`, offset: 0 };
+          const to = {};
+          if (o.scale) {
+            from.scale = `${sx}`;
+            from.transformOrigin = to.transformOrigin = "0 0";
+          }
+          el.animate([from, to], { duration: BASE, easing: EASE, id: "flip" });
+        });
+        if (o.ghost === false || before.size > 8) return;
+        const host = root.closest(".modal") || document.body;
+        before.forEach((old) => ghost(old.el, old.rect, old.parentClass, host));
+      };
+    }
+
+    // 内容区里整块出现或消失时，下面的内容顺势让位。
+    function blocks() {
+      return capture(byId("contentScroll"), ":scope > *");
+    }
+
+    let gridKey = null;
+    function gridView(key) {
+      if (gridKey !== null && gridKey !== key) {
+        enter(byId("grid"), 8);
+        enter(byId("empty"), 8);
+      }
+      gridKey = key;
+    }
+
+    function thumbIn(img) {
+      run(img, { opacity: 0 }, BASE);
+    }
+
+    function confirmOn(btn) {
+      if (!btn) return;
+      clearTimeout(btn._doneTimer);
+      btn.classList.add("is-done");
+      btn._doneTimer = setTimeout(() => btn.classList.remove("is-done"), 1200);
+    }
+
+    function observe(el, callback, options) {
+      if (!el || !("MutationObserver" in window)) return;
+      new MutationObserver(callback).observe(el, options || { childList: true, subtree: true, characterData: true });
+    }
+
+    // 计数变化：新值从下方顶上来。占位符到首个数值不算变化。
+    ["countLabel", "driveCountBadge", "scopeOptionsText", "cleanupGroupCount", "cleanupFileCount",
+      "cleanupSelectedCount", "cleanupSelectedSize", "histResumeCount", "histDoneCount", "histTotalCount",
+      "histVisibleCount", "queueRunningCount", "queueWaitingCount", "queueDoneCount", "queueErrorCount",
+    ].forEach((id) => {
+      const el = byId(id);
+      let last = el ? el.textContent : "";
+      observe(el, () => {
+        const next = el.textContent;
+        if (next === last) return;
+        if (last && last !== "—") run(el, { opacity: 0, translate: "0 .45em" });
+        last = next;
+      });
+    });
+
+    // 播放页提示：换了一句话才淡入，进度百分比跳动不算。
+    (() => {
+      const el = byId("modalInfo");
+      if (!el) return;
+      const shape = () => el.textContent.replace(/[\d.]+/g, "#");
+      let last = shape();
+      observe(el, () => {
+        const next = shape();
+        if (next !== last && last) run(el, { opacity: 0 }, BASE);
+        last = next;
+      });
+    })();
+
+    // 筛选项是整段重绘的：让新选中项的底色过渡进来，展开箭头转过去。
+    ["channelList", "categoryTags", "extTags", "themeTags", "backgroundTags", "subFolderRows",
+      "sortTags", "viewTags", "tree"].forEach((id) => {
+      const el = byId(id);
+      let active = null;
+      let twisties = new Map();
+      observe(el, () => {
+        const nextActive = new Set();
+        el.querySelectorAll(".active").forEach((node) => {
+          const k = JSON.stringify(node.dataset);
+          if (active && active.size && !active.has(k)) {
+            run(node, { backgroundColor: "transparent", borderColor: "transparent" });
+          }
+          nextActive.add(k);
+        });
+        active = nextActive;
+        const nextTwisties = new Map();
+        el.querySelectorAll(".ch-twisty[data-expand-lib], .twisty").forEach((node) => {
+          const row = node.closest("[data-tree-key], [data-path]") || node;
+          const k = node.dataset.expandLib || row.dataset.treeKey || row.dataset.path || "";
+          const text = node.textContent.trim();
+          const prev = twisties.get(k);
+          if (prev && prev !== text && (text === "▼" || text === "▶")) {
+            run(node, { rotate: text === "▼" ? "-90deg" : "90deg" });
+          }
+          nextTwisties.set(k, text);
+        });
+        twisties = nextTwisties;
+      }, { childList: true, subtree: true });
+    });
+
+    // 加载 → 内容 → 空 / 出错：换了一种内容才淡入。
+    ["cleanupBody", "historyBody", "queueBody", "queuePickerList", "seriesModalList"].forEach((id) => {
+      const el = byId(id);
+      let last = "";
+      observe(el, () => {
+        const first = el.firstElementChild;
+        const title = first && first.classList.contains("workspace-empty") ? first.textContent : "";
+        const tab = el.parentNode.querySelector(".workspace-tabs [aria-pressed='true']");
+        const next = `${first ? first.className : ""}|${title}|${tab ? tab.id || tab.dataset.filter : ""}`;
+        if (next !== last) enter(el, 6);
+        last = next;
+      }, { childList: true });
+    });
+
+    document.querySelectorAll(".workspace-tabs").forEach((tabs) => {
+      if (!("ResizeObserver" in window)) return;
+      const ink = document.createElement("span");
+      ink.className = "tab-ink";
+      ink.setAttribute("aria-hidden", "true");
+      tabs.appendChild(ink);
+      let placed = false;
+      const place = (instant) => {
+        const on = tabs.querySelector(".btn.primary");
+        if (!on || !on.offsetWidth) { placed = false; return; }
+        if (instant || !placed) ink.style.transition = "none";
+        ink.style.width = `${on.offsetWidth}px`;
+        ink.style.height = `${on.offsetHeight}px`;
+        ink.style.translate = `${on.offsetLeft}px ${on.offsetTop}px`;
+        if (ink.style.transition) { void ink.offsetWidth; ink.style.transition = ""; }
+        placed = true;
+        // 重复 add 同一个类也会产生 class 变更记录，不判断会让下面的观察器无限自触发。
+        if (!tabs.classList.contains("has-ink")) tabs.classList.add("has-ink");
+      };
+      observe(tabs, () => place(false), { attributes: true, subtree: true, attributeFilter: ["class"] });
+      new ResizeObserver(() => place(true)).observe(tabs);
+    });
+
+    // 弹窗从刚才点的地方长出来；键盘打开则从中心。
+    let point = null;
+    document.addEventListener("pointerdown", (e) => { point = { x: e.clientX, y: e.clientY }; }, true);
+    document.addEventListener("keydown", () => { point = null; }, true);
+    document.querySelectorAll(".modal").forEach((modal) => {
+      let open = false;
+      observe(modal, () => {
+        const next = modal.classList.contains("open");
+        if (next === open) return;
+        open = next;
+        if (!next) return;
+        const panel = modal.querySelector(":scope > .workspace-panel, :scope > .settings-panel, :scope > .player-wrap, :scope > #seriesModalList");
+        if (panel) panel.style.transformOrigin = point ? `${point.x - panel.offsetLeft}px ${point.y - panel.offsetTop}px` : "";
+      }, { attributes: true, attributeFilter: ["class"] });
+    });
+
+    const preview = byId("excerptPreview");
+    if (preview) preview.addEventListener("load", () => enter(preview));
+
+    return { enter, capture, blocks, cardKey, gridView, thumbIn, confirmOn, reduced: () => reduce.matches };
   })();
   </script>
   <script>
@@ -3182,10 +3602,14 @@
       bar.dataset.continueVersion = version;
       const rows = historyEntries("resume").slice(0, 8);
       if (!rows.length) {
+        const settleGone = (typeof Motion !== "undefined" ? Motion.blocks() : null);
         bar.style.display = "none";
         bar.innerHTML = "";
+        if (settleGone) settleGone();
         return;
       }
+      const settleBlocks = bar.style.display === "none" ? (typeof Motion !== "undefined" ? Motion.blocks() : null) : null;
+      const settleChips = typeof Motion !== "undefined" && Motion.capture(bar, ".continue-chip", (el) => el.dataset.playId);
       bar.style.display = "flex";
       bar.innerHTML = `<span class="cont-label">继续看</span>` + rows.map((r) => {
         const dur = Number(r.duration) || 0;
@@ -3197,6 +3621,8 @@
         </button>`;
       }).join("");
       const chips = [...bar.querySelectorAll("[data-play-id]")];
+      if (settleChips) settleChips();
+      if (settleBlocks) settleBlocks();
       try {
         const response = await fetch("/api/videos-by-ids", {
           method: "POST",
@@ -3232,6 +3658,8 @@
 
     function setSidebarHidden(hidden) {
       const before = document.body.classList.contains("sidebar-hidden");
+      const settle = typeof Motion !== "undefined" && before !== !!hidden && !isMobile()
+        ? Motion.capture($("grid"), ".card", Motion.cardKey, { scale: true, enterNew: false, ghost: false }) : null;
       document.body.classList.toggle("sidebar-hidden", !!hidden);
       state._virtualCols = null;
       if (isMobile()) {
@@ -3246,6 +3674,7 @@
         }), "ERROR");
       }
       renderCategoryTags(state.categories || []);
+      if (settle) settle();
       clientLog("sidebar_visibility_changed", filterStateFields({
         hidden_before: before,
         hidden_after: document.body.classList.contains("sidebar-hidden"),
@@ -3571,7 +4000,11 @@
     function renderScanPanel(scan) {
       const panel = $("scanPanel");
       clearTimeout(scanHideTimer);
-      panel.hidden = false;
+      if (panel.hidden) {
+        const settle = (typeof Motion !== "undefined" ? Motion.blocks() : null);
+        panel.hidden = false;
+        if (settle) settle();
+      }
       const num = (v) => Number(v || 0).toLocaleString("zh-CN");
       const seconds = Math.floor(scan.elapsed || 0);
       const determinate = scan.stage === "verify" && scan.total > 0;
@@ -3602,7 +4035,11 @@
       $("scanDetail").textContent = "";
       $("scanCurrent").textContent = "";
       clearTimeout(scanHideTimer);
-      scanHideTimer = setTimeout(() => { panel.hidden = true; }, failed ? 15000 : 5000);
+      scanHideTimer = setTimeout(() => {
+        const settle = (typeof Motion !== "undefined" ? Motion.blocks() : null);
+        panel.hidden = true;
+        if (settle) settle();
+      }, failed ? 15000 : 5000);
     }
 
     let probeHideTimer = 0;
@@ -3614,7 +4051,11 @@
     function renderProbePanel(probe) {
       const panel = $("probePanel");
       clearTimeout(probeHideTimer);
-      panel.hidden = false;
+      if (panel.hidden) {
+        const settle = (typeof Motion !== "undefined" ? Motion.blocks() : null);
+        panel.hidden = false;
+        if (settle) settle();
+      }
       const num = (v) => Number(v || 0).toLocaleString("zh-CN");
       const counted = !probe.waiting && probe.total > 0;
       const label = probe.waiting
@@ -3647,7 +4088,11 @@
       $("probeDetail").textContent = "";
       $("probeCurrent").textContent = "";
       clearTimeout(probeHideTimer);
-      probeHideTimer = setTimeout(() => { panel.hidden = true; }, failed ? 15000 : 5000);
+      probeHideTimer = setTimeout(() => {
+        const settle = (typeof Motion !== "undefined" ? Motion.blocks() : null);
+        panel.hidden = true;
+        if (settle) settle();
+      }, failed ? 15000 : 5000);
     }
 
     function watchScan() {
@@ -4757,6 +5202,7 @@
       img.style.opacity = "";
       const ph = img.parentNode && img.parentNode.querySelector(".ph");
       if (ph) ph.style.display = "none";
+      if (typeof Motion !== "undefined") Motion.thumbIn(img);
     }
 
     function thumbLoadGiveUp(img, reason) {
@@ -5339,7 +5785,10 @@
           finish("single", { skip_reason: "html_identical", key_prefix: _fpPrefix(key, 24) });
           return;
         }
+        const settle = typeof Motion !== "undefined" && Motion.capture($("channelList"), ".channel-item",
+          (el) => `${el.dataset.lib || ""}|${el.dataset.cat || ""}|${el.dataset.diskHeader || ""}`, { ghost: false });
         $("channelList").innerHTML = html;
+        if (settle) settle();
         state._lastChannelsKey = key;
         state._lastChannelsHtml = html;
         finish("single", { rebuild: true, key_prefix: _fpPrefix(key, 24) });
@@ -5409,7 +5858,10 @@
         finish("multi", { skip_reason: "html_identical", key_prefix: _fpPrefix(key, 24) });
         return;
       }
+      const settle = typeof Motion !== "undefined" && Motion.capture($("channelList"), ".channel-item",
+        (el) => `${el.dataset.lib || ""}|${el.dataset.cat || ""}|${el.dataset.diskHeader || ""}`, { ghost: false });
       $("channelList").innerHTML = html;
+      if (settle) settle();
       state._lastChannelsKey = key;
       state._lastChannelsHtml = html;
       finish("multi", { rebuild: true, key_prefix: _fpPrefix(key, 24) });
@@ -5977,7 +6429,7 @@
         io.observe(filters);
       }
       btn.addEventListener("click", () => {
-        filters.scrollIntoView({ behavior: "smooth", block: "start" });
+        filters.scrollIntoView({ behavior: typeof Motion !== "undefined" && Motion.reduced() ? "auto" : "smooth", block: "start" });
       });
     }
 
@@ -6093,6 +6545,7 @@
           dupEl = document.createElement("span");
           dupEl.className = "dup-badge";
           thumb.appendChild(dupEl);
+          if (typeof Motion !== "undefined") Motion.enter(dupEl, 0);
         }
         if (dupEl.textContent !== text) dupEl.textContent = text;
         if (dupEl.getAttribute("title") !== title) dupEl.setAttribute("title", title);
@@ -6107,6 +6560,7 @@
           badEl.className = "bad-badge";
           badEl.textContent = "损坏";
           thumb.appendChild(badEl);
+          if (typeof Motion !== "undefined") Motion.enter(badEl, 0);
         }
         if (badEl.getAttribute("title") !== title) badEl.setAttribute("title", title);
       } else if (badEl) {
@@ -6191,6 +6645,7 @@
       const scrollTop = root.scrollTop;
       const overflowAnchor = root.style.overflowAnchor;
       root.style.overflowAnchor = "none";
+      const settle = typeof Motion !== "undefined" ? Motion.capture(grid, ".card", Motion.cardKey) : null;
       try {
         if (state.virtualEnabled) {
           state._virtualWindowKey = "";
@@ -6214,6 +6669,7 @@
         root.scrollTop = scrollTop;
         root.style.overflowAnchor = overflowAnchor;
       }
+      if (settle) settle();
     }
 
     function applyDurationBadgesFromLoaded() {
@@ -6696,6 +7152,10 @@
       const beforeScrollHeight = root ? root.scrollHeight : 0;
       const beforeClientHeight = root ? root.clientHeight : 0;
       let dropped = 0;
+      if (!append && typeof Motion !== "undefined") {
+        Motion.gridView(JSON.stringify([state.lib, state.category, state.folder, state.folderAll, state.ext,
+          state.genre, state.theme, state.background, state.query, state.sort, state.view]));
+      }
       let droppedBaseDelta = 0;
       if (!append) {
         state.loadedVideos = (videos || []).slice();
@@ -6789,7 +7249,11 @@
         try {
           if (!append) grid.innerHTML = "";
           if (videos && videos.length) {
+            const shownBefore = grid.children.length;
             grid.insertAdjacentHTML("beforeend", videos.map(cardHtml).join(""));
+            if (append && typeof Motion !== "undefined") {
+              Array.from(grid.children).slice(shownBefore, shownBefore + 24).forEach((card) => Motion.enter(card));
+            }
           }
           updateGridHint();
           watchThumbs(grid);
@@ -9241,6 +9705,7 @@
         if (action === "path" && data.path) {
           try {
             await navigator.clipboard.writeText(data.path);
+            if (typeof Motion !== "undefined") Motion.confirmOn($("btnCopyPath"));
             $("modalInfo").textContent = (data.remote ? "已复制播放地址：\n" : "已复制路径：\n") + data.path;
           } catch {
             prompt(data.remote ? "复制播放地址：" : "复制路径：", data.path);
@@ -9333,7 +9798,9 @@
       const el = document.createElement("div");
       el.className = "vg-toast" + (opts && opts.error ? " err" : "");
       el.textContent = text;
+      const settle = typeof Motion !== "undefined" && Motion.capture(host, ".vg-toast", null, { enterNew: false, ghost: false });
       host.appendChild(el);
+      if (settle) settle();
       requestAnimationFrame(() => el.classList.add("show"));
       const hold = opts && opts.error ? 3200 : 1600;
       setTimeout(() => {
@@ -9558,7 +10025,10 @@
         const key = toggle.getAttribute("data-toggle-key") || toggle.dataset.toggle || "";
         if (state.expanded.has(key)) state.expanded.delete(key);
         else state.expanded.add(key);
+        const settle = typeof Motion !== "undefined" && Motion.capture($("tree"), ".tree-item",
+          (el) => el.getAttribute("data-tree-key") || `${el.dataset.lib || ""}|${el.dataset.path || ""}`, { ghost: false });
         $("tree").innerHTML = renderTree(state.tree);
+        if (settle) settle();
         return;
       }
       const item = e.target.closest(".tree-item");
@@ -9631,6 +10101,7 @@
         kind,
         ext: card.dataset.ext || "",
       });
+      card.classList.add("is-opening");
       try {
         const info = await fetch(infoUrl(id, root, operationId), {
           headers: { "X-VG-Operation-ID": operationId },
@@ -9638,6 +10109,7 @@
           if (!r.ok) throw new Error("not found");
           return r.json();
         });
+        card.classList.remove("is-opening");
         openPlayer(
           id,
           info.name,
@@ -9648,6 +10120,7 @@
           playerExtraFromInfo(info, root)
         );
       } catch (err) {
+        card.classList.remove("is-opening");
         clientLog("video_open_failed", {
           video_id: id,
           root,
@@ -9953,6 +10426,7 @@
       const removed = new Set(removedItems.map(videoLocationKey));
       if (!Number.isInteger(gi) || !groups[gi]) return;
       groups[gi].items = (groups[gi].items || []).filter((it) => !removed.has(videoLocationKey(it)));
+      const settle = typeof Motion !== "undefined" && Motion.capture(body, ".cleanup-group, .media-row");
       panel.querySelectorAll(".media-row").forEach((row) => {
         const box = row.querySelector(".cleanup-check");
         if (box && removed.has(videoLocationKey(box.dataset))) row.remove();
@@ -9975,6 +10449,7 @@
         body.innerHTML = workspaceEmptyHtml("当前范围已整理", cleanupEmptyText());
         body.dataset.groups = "[]";
       }
+      if (settle) settle();
       syncCleanupSelection();
     }
 
@@ -10372,11 +10847,13 @@
       const chip = e.target.closest("[data-play-id]");
       if (!chip) return;
       const id = chip.dataset.playId;
+      chip.classList.add("is-opening");
       try {
         await openFromHistory(id, chip.dataset.playRoot || "");
       } catch (err) {
         alert(err.message || "无法打开该条目");
       }
+      chip.classList.remove("is-opening");
     });
     renderContinueBar();
 
@@ -10815,7 +11292,7 @@
         const progress = isActive(j)
           ? `<div class="queue-progress-row"><div class="queue-progress" role="progressbar" aria-label="任务进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="width:${pct}%"></i></div><span>${pct}%</span></div>`
           : "";
-        return `<article class="queue-task" data-status="${escapeAttr(st)}">
+        return `<article class="queue-task" data-job="${escapeAttr(j.id)}" data-status="${escapeAttr(st)}">
           <div class="queue-task-index" aria-hidden="true">${String(i + 1).padStart(2, "0")}</div>
           <div class="queue-task-main">
             <div class="queue-task-heading"><strong>${escapeHtml(j.name || j.vid || "未命名任务")}</strong><span class="queue-status ${escapeAttr(st)}">${escapeHtml(statusLabel[st] || st)}</span></div>
@@ -10827,7 +11304,19 @@
       }).join("");
       if (body.innerHTML !== html) {
         const focusedJob = body.contains(document.activeElement) ? document.activeElement.dataset.jid : null;
+        const jobKey = (el) => el.dataset.job;
+        const widths = new Map([...body.querySelectorAll(".queue-task")]
+          .map((el) => [jobKey(el), el.querySelector(".queue-progress > i")?.style.width]));
+        const settle = typeof Motion !== "undefined" && Motion.capture(body, ".queue-task", jobKey, { enterNew: widths.size > 0 });
         body.innerHTML = html;
+        if (settle) settle();
+        body.querySelectorAll(".queue-task").forEach((el) => {
+          const bar = el.querySelector(".queue-progress > i");
+          const from = widths.get(jobKey(el));
+          if (bar && from && from !== bar.style.width && bar.animate) {
+            bar.animate([{ width: from }, { width: bar.style.width }], { duration: 400, easing: "linear" });
+          }
+        });
         if (focusedJob) {
           const button = [...body.querySelectorAll(".queue-cancel")].find((el) => el.dataset.jid === focusedJob);
           if (button && !button.disabled) button.focus({ preventScroll: true });
@@ -11123,6 +11612,7 @@
 
     function setCoverSeekBusy(busy) {
       coverSeekBusy = !!busy;
+      $("coverPanel")?.setAttribute("aria-busy", String(coverSeekBusy));
       ["btnCoverSeek", "btnCoverNow"].forEach((id) => {
         const btn = $(id);
         if (btn) btn.disabled = coverSeekBusy;

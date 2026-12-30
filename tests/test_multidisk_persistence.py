@@ -14,7 +14,7 @@ from vg.catalog_db import load_catalog_videos, read_catalog_root
 from vg.catalog_repository import find_video_by_id
 from vg.disk_libs import (
     discover_indexed_roots,
-    ensure_library,
+    load_library_from_index,
     root_for_item,
     save_libraries_by_root,
     save_library_item,
@@ -363,7 +363,7 @@ class MultiDiskPersistenceTests(unittest.TestCase):
 
         set_mounted_roots(restored, primary=str(self.root_a))
         for root in restored:
-            self.assertTrue(ensure_library(root))
+            self.assertTrue(load_library_from_index(root))
         self.assertEqual(publish_unified_library(), 2)
         self.assertEqual(len(videos_for_scope(None)), 2)
 

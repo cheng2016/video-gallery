@@ -82,7 +82,7 @@ def _disk_lib_snapshot(root_s: str, *, index_mtime: float | None = None) -> list
 _catalog_missing_until: dict[str, float] = {}
 _CATALOG_MISSING_COOLDOWN_S = 60.0
 # 空的 catalog.sqlite（接受 0 行）同理：同一次启动突发里，
-# ensure_library / publish 不要反复重开 SQLite。
+# load_library_from_index / publish 不要反复重开 SQLite。
 # 按缓存路径记；catalog mtime 变了（扫描写入了行）就失效。
 _catalog_empty_until: dict[str, float] = {}
 _catalog_empty_mtime: dict[str, float] = {}
@@ -623,7 +623,7 @@ def patch_library_media_items(items: list[dict], *, fields: tuple) -> int:
     """只补匹配行的探测/封面字段。不插入新行，也不整行替换片库条目。"""
     from vg.catalog_db import catalog_mtime, patch_catalog_video_fields
     from vg.schema import PROBE_RESULT_FIELDS, THUMB_RESULT_FIELDS, media_item_signature
-    from vg.state import invalidate_query_caches
+    from vg.state import invalidate_query_caches, invalidate_response_caches
 
     if not items:
         return 0
@@ -743,11 +743,7 @@ def patch_library_media_items(items: list[dict], *, fields: tuple) -> int:
 
     invalidate_query_caches()
     try:
-        from vg.web import invalidate_response_caches
-
         invalidate_response_caches(keep_tree=thumbs_only)
-    except ImportError:
-        pass
     except Exception as exc:
         from vg.diagnostics import error
 
@@ -878,10 +874,12 @@ def _store_lib(
         }
 
 
-def load_library_from_index(root: Path | str) -> bool:
+def load_library_from_index(root: Path | str | None) -> bool:
     """把某盘已保存的片库载入 disk_libs，不切换当前界面正在看的根。"""
     from vg.catalog_db import catalog_exists, catalog_mtime, load_catalog_videos
 
+    if not root:
+        return False
     # 热路径：by-ids / thumb 的内存里已经有这张盘。不要每次请求都归档几千行或重开 SQLite。
     if memory_catalog_ready(root):
         return True
@@ -1249,13 +1247,6 @@ def discover_indexed_roots() -> list[str]:
     return roots
 
 
-def ensure_library(root: str | Path | None) -> bool:
-    """确保该根的片库在 disk_libs 里。不切换当前界面正在看的盘。"""
-    if not root:
-        return False
-    return load_library_from_index(root)
-
-
 def find_in_disk_libs(vid: str, prefer_root: str | None = None) -> dict | None:
     """在已归档或已缓存的各盘片库里按 id 查找。"""
     if not vid:
@@ -1264,7 +1255,7 @@ def find_in_disk_libs(vid: str, prefer_root: str | None = None) -> dict | None:
     catalog_writer_busy = is_catalog_writer_busy()
     if prefer and not catalog_writer_busy:
         if not memory_catalog_ready(prefer):
-            ensure_library(prefer)
+            load_library_from_index(prefer)
     with _libs_guard("disk_libs_lookup_by_id"):
         libs = STATE.get("disk_libs") or {}
         if prefer:

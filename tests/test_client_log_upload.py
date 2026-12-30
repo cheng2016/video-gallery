@@ -5,17 +5,13 @@ from __future__ import annotations
 import shutil
 import subprocess
 import unittest
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parent.parent
+from tests.index_html_js import extract_index_decl, read_index_html
 
 
 class ClientLogUploadTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "需要 node")
     def test_upload_consumes_response_body(self) -> None:
-        html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
-        start = "function postClientLogs("
-        source = start + html.split(start, 1)[1].split("function flushClientLogs(", 1)[0]
+        source = extract_index_decl(read_index_html(), "postClientLogs")
         script = source + r"""
 let lastClientLogFailureAt = 0, consumed = 0;
 const errors = [];

@@ -76,7 +76,7 @@ def _unique_mp4_path(out_dir: Path, base_name: str) -> Path:
     return candidate
 
 
-def _unique_out_path(out_dir: Path, base_name: str, ext: str = ".mp4") -> Path:
+def unique_out_path(out_dir: Path, base_name: str, ext: str = ".mp4") -> Path:
     stem = _sanitize_filename(base_name)
     suffix = ext if ext.startswith(".") else f".{ext}"
     candidate = out_dir / f"{stem}{suffix}"
@@ -87,7 +87,7 @@ def _unique_out_path(out_dir: Path, base_name: str, ext: str = ".mp4") -> Path:
     return candidate
 
 
-def _path_under_root(path: Path, root: Path | None = None) -> bool:
+def path_under_root(path: Path, root: Path | None = None) -> bool:
     use_root = root if root is not None else STATE.get("root")
     if not use_root or not path:
         return False
@@ -339,7 +339,7 @@ def _ffmpeg_popen_flags() -> int:
     return flags
 
 
-def _humanize_ffmpeg_err(err: str, *, src_ext: str = "") -> str:
+def humanize_ffmpeg_err(err: str, *, src_ext: str = "") -> str:
     text = (err or "").strip()
     low = text.lower()
     ext = (src_ext or "").lower()
@@ -514,6 +514,14 @@ def enqueue_convert_job(
     return True, "已加入转换队列", job_id
 
 
+_CONVERT_KIND_WORKERS: dict = {}
+
+
+def register_convert_worker(kind: str, worker) -> None:
+    """Register a queue worker for a convert kind owned by another module."""
+    _CONVERT_KIND_WORKERS[str(kind or "")] = worker
+
+
 def pump_convert_queue() -> None:
     """Start queued jobs up to CONVERT_MAX_PARALLEL."""
     with _convert_lock:
@@ -544,9 +552,11 @@ def pump_convert_queue() -> None:
         elif kind == "transcode":
             target = _transcode_worker
         elif kind in ("gif", "clip"):
-            from vg.excerpt import run_excerpt_job
+            target = _CONVERT_KIND_WORKERS.get(kind)
+            if target is None:
+                import vg.excerpt
 
-            target = run_excerpt_job
+                target = _CONVERT_KIND_WORKERS[kind]
         else:
             target = _convert_worker
         threading.Thread(
@@ -564,7 +574,7 @@ def _run_convert_job_wrapper(worker, job_id: str, vid: str, root: str | None) ->
         pump_convert_queue()
 
 
-def _convert_job_update(job_id: str, **kwargs) -> None:
+def convert_job_update(job_id: str, **kwargs) -> None:
     with _convert_lock:
         job = STATE["convert_jobs"].get(job_id)
         if not job:
@@ -572,7 +582,7 @@ def _convert_job_update(job_id: str, **kwargs) -> None:
         job.update(kwargs)
 
 
-def _convert_job_cancelled(job_id: str) -> bool:
+def convert_job_cancelled(job_id: str) -> bool:
     with _convert_lock:
         job = STATE["convert_jobs"].get(job_id) or {}
         return bool(job.get("cancel"))
@@ -612,7 +622,7 @@ def _kill_convert_proc(proc: subprocess.Popen | None) -> None:
             pass
 
 
-def _register_converted_mp4(
+def register_converted_mp4(
     out_path: Path,
     item_hint: dict | None = None,
     *,
@@ -717,7 +727,7 @@ def _register_converted_mp4(
     return item
 
 
-def _run_ffmpeg_attempts(
+def run_ffmpeg_attempts(
     job_id: str,
     ffmpeg: str,
     attempts: list[tuple[str, list[str]]],
@@ -729,7 +739,7 @@ def _run_ffmpeg_attempts(
     """按顺序尝试多组 ffmpeg 参数。返回 (ok, msg)。"""
     last_err = ""
     for label, cmd_tail in attempts:
-        if _convert_job_cancelled(job_id):
+        if convert_job_cancelled(job_id):
             return False, "已取消"
         try:
             if out_path.exists():
@@ -737,7 +747,7 @@ def _run_ffmpeg_attempts(
         except OSError:
             pass
         cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "info"] + cmd_tail
-        _convert_job_update(job_id, status="running", msg=f"正在{label}…", percent=0)
+        convert_job_update(job_id, status="running", msg=f"正在{label}…", percent=0)
         log(f"[{log_tag}] {label}: {' '.join(cmd[:8])} … → {out_path.name}")
         if duration_hint:
             log(f"[{log_tag}] 将按时长 {duration_hint:.1f}s 上报进度（约每 10% 打一条日志）")
@@ -763,7 +773,7 @@ def _run_ffmpeg_attempts(
             last_log_t = 0.0
             assert proc.stderr is not None
             for line in proc.stderr:
-                if _convert_job_cancelled(job_id):
+                if convert_job_cancelled(job_id):
                     cancelled = True
                     _kill_convert_proc(proc)
                     break
@@ -775,7 +785,7 @@ def _run_ffmpeg_attempts(
                     continue
                 if duration_hint and duration_hint > 0:
                     pct = max(0, min(99, int(t * 100 / duration_hint)))
-                    _convert_job_update(job_id, percent=pct, msg=f"正在{label}… {pct}%")
+                    convert_job_update(job_id, percent=pct, msg=f"正在{label}… {pct}%")
                     if pct >= last_logged_pct + 10:
                         last_logged_pct = pct
                         log(f"[{log_tag}] 进度 {pct}% time={t:.1f}s/{duration_hint:.1f}s job={job_id}")
@@ -784,7 +794,7 @@ def _run_ffmpeg_attempts(
                     if elapsed >= last_log_t + 15:
                         last_log_t = elapsed
                         mm, ss = divmod(elapsed, 60)
-                        _convert_job_update(
+                        convert_job_update(
                             job_id,
                             percent=0,
                             msg=f"正在{label}… 已处理 {mm}:{ss:02d}（时长未知）",
@@ -795,7 +805,7 @@ def _run_ffmpeg_attempts(
                 job = STATE["convert_jobs"].get(job_id)
                 if job is not None:
                     job["proc"] = None
-            if cancelled or _convert_job_cancelled(job_id):
+            if cancelled or convert_job_cancelled(job_id):
                 try:
                     out_path.unlink(missing_ok=True)
                 except OSError:
@@ -808,9 +818,9 @@ def _run_ffmpeg_attempts(
         except Exception as e:
             last_err = str(e)
             log(f"[{log_tag}] {label}异常: {e}")
-            if _convert_job_cancelled(job_id):
+            if convert_job_cancelled(job_id):
                 return False, "已取消"
-    return False, _humanize_ffmpeg_err(last_err or "转换失败", src_ext=src_ext)
+    return False, humanize_ffmpeg_err(last_err or "转换失败", src_ext=src_ext)
 
 
 def _run_ffmpeg_convert(
@@ -838,7 +848,7 @@ def _run_ffmpeg_convert(
             ],
         ),
     ]
-    return _run_ffmpeg_attempts(job_id, ffmpeg, attempts, out_path, duration_hint, log_tag="转MP4")
+    return run_ffmpeg_attempts(job_id, ffmpeg, attempts, out_path, duration_hint, log_tag="转MP4")
 
 
 def _run_ffmpeg_fix_audio(
@@ -873,7 +883,7 @@ def _run_ffmpeg_fix_audio(
             ],
         ),
     ]
-    return _run_ffmpeg_attempts(job_id, ffmpeg, attempts, out_path, duration_hint, log_tag="修声音")
+    return run_ffmpeg_attempts(job_id, ffmpeg, attempts, out_path, duration_hint, log_tag="修声音")
 
 
 def _prepare_convert_input(item: dict) -> tuple[list[str], Path, Path | None, float | None]:
@@ -994,7 +1004,7 @@ def _convert_mp4_base_name(item: dict, src: Path | None = None) -> str:
     return _parent_dir_base_name(src, item) or "video"
 
 
-def _transcode_output_base_name(item: dict, src: Path | None = None) -> str:
+def transcode_output_base_name(item: dict, src: Path | None = None) -> str:
     """Name for converted output; HLS index.m3u8 → parent folder, never 'index'."""
     return _convert_mp4_base_name(item, src)
 
@@ -1035,37 +1045,37 @@ def _convert_worker(job_id: str, vid: str, root: str | None = None) -> None:
     try:
         item = find_video_by_id(vid, prefer_root=root)
         if not item:
-            _convert_job_update(job_id, status="error", msg="未找到视频", percent=0)
+            convert_job_update(job_id, status="error", msg="未找到视频", percent=0)
             return
         ffmpeg = STATE.get("ffmpeg")
         if not ffmpeg:
-            _convert_job_update(job_id, status="error", msg="未找到 ffmpeg", percent=0)
+            convert_job_update(job_id, status="error", msg="未找到 ffmpeg", percent=0)
             return
-        if _convert_job_cancelled(job_id):
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+        if convert_job_cancelled(job_id):
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
             return
-        _convert_job_update(job_id, status="running", msg="正在分析时长…", percent=0)
+        convert_job_update(job_id, status="running", msg="正在分析时长…", percent=0)
         input_args, out_dir, tmp_path, duration_hint = _prepare_convert_input(item)
         if not duration_hint:
             duration_hint = _probe_input_duration(ffmpeg, input_args)
         if duration_hint:
-            _convert_job_update(job_id, duration=duration_hint)
+            convert_job_update(job_id, duration=duration_hint)
         item_root = root_for_item(item)
-        if not _path_under_root(out_dir, item_root):
-            _convert_job_update(job_id, status="error", msg="输出目录不在扫描根下", percent=0)
+        if not path_under_root(out_dir, item_root):
+            convert_job_update(job_id, status="error", msg="输出目录不在扫描根下", percent=0)
             return
         base_name = _convert_mp4_base_name(
             item,
             out_dir / Path(item.get("filename") or item.get("rel") or "index.m3u8").name,
         )
         out_path = _unique_mp4_path(out_dir, base_name)
-        if not _path_under_root(out_path, item_root):
-            _convert_job_update(job_id, status="error", msg="输出路径非法", percent=0)
+        if not path_under_root(out_path, item_root):
+            convert_job_update(job_id, status="error", msg="输出路径非法", percent=0)
             return
-        if _convert_job_cancelled(job_id):
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+        if convert_job_cancelled(job_id):
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
             return
-        _convert_job_update(
+        convert_job_update(
             job_id,
             status="running",
             msg="开始转换…",
@@ -1074,8 +1084,8 @@ def _convert_worker(job_id: str, vid: str, root: str | None = None) -> None:
         )
         ok, msg = _run_ffmpeg_convert(job_id, ffmpeg, input_args, out_path, duration_hint)
         if ok:
-            added = _register_converted_mp4(out_path, item)
-            _convert_job_update(
+            added = register_converted_mp4(out_path, item)
+            convert_job_update(
                 job_id,
                 status="done",
                 msg=f"已保存并加入片库：{out_path}",
@@ -1084,24 +1094,24 @@ def _convert_worker(job_id: str, vid: str, root: str | None = None) -> None:
                 added_id=(added or {}).get("id") or "",
             )
             log(f"[转MP4] 完成 {vid} → {out_path}")
-        elif msg == "已取消" or _convert_job_cancelled(job_id):
+        elif msg == "已取消" or convert_job_cancelled(job_id):
             try:
                 out_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
         else:
             try:
                 if out_path.exists() and out_path.stat().st_size == 0:
                     out_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            _convert_job_update(job_id, status="error", msg=msg[:500] or "转换失败", percent=0)
+            convert_job_update(job_id, status="error", msg=msg[:500] or "转换失败", percent=0)
     except Exception as e:
-        if _convert_job_cancelled(job_id):
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+        if convert_job_cancelled(job_id):
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
         else:
-            _convert_job_update(job_id, status="error", msg=str(e), percent=0)
+            convert_job_update(job_id, status="error", msg=str(e), percent=0)
         log(f"[转MP4] 任务失败 {vid}: {e}")
     finally:
         if tmp_path:
@@ -1254,7 +1264,7 @@ def _run_ffmpeg_fps30(
                 ],
             )
         )
-    return _run_ffmpeg_attempts(job_id, ffmpeg, attempts, out_path, duration_hint, log_tag="帧率转码")
+    return run_ffmpeg_attempts(job_id, ffmpeg, attempts, out_path, duration_hint, log_tag="帧率转码")
 
 
 def _run_ffmpeg_transcode(
@@ -1326,7 +1336,7 @@ def _run_ffmpeg_transcode(
             f"转码({v_label}+音频)",
             input_args + ["-map", "0:v:0", "-map", "0:a?", *vf, *v_args, *audio_re, *container, str(out_path)],
         ))
-    return _run_ffmpeg_attempts(
+    return run_ffmpeg_attempts(
         job_id, ffmpeg, attempts, out_path, duration_hint, log_tag="转换", src_ext=src_ext,
     )
 
@@ -1350,11 +1360,11 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
     try:
         item = find_video_by_id(vid, prefer_root=root)
         if not item:
-            _convert_job_update(job_id, status="error", msg="未找到视频", percent=0)
+            convert_job_update(job_id, status="error", msg="未找到视频", percent=0)
             return
         ffmpeg = STATE.get("ffmpeg")
         if not ffmpeg:
-            _convert_job_update(job_id, status="error", msg="未找到 ffmpeg", percent=0)
+            convert_job_update(job_id, status="error", msg="未找到 ffmpeg", percent=0)
             return
         src_ext = (item.get("ext") or "").lower()
         if src_ext in RM_EXTS:
@@ -1363,10 +1373,10 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
                 STATE["ffmpeg_rm_pending"] = False
                 log(f"[转换] 任务内补探测 RealMedia={STATE.get('ffmpeg_rm')} job={job_id}")
             if not STATE.get("ffmpeg_rm"):
-                _convert_job_update(job_id, status="error", msg=RM_UNAVAILABLE_MSG, percent=0)
+                convert_job_update(job_id, status="error", msg=RM_UNAVAILABLE_MSG, percent=0)
                 return
-        if _convert_job_cancelled(job_id):
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+        if convert_job_cancelled(job_id):
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
             return
         encoder = normalize_video_encoder(requested_encoder)
         out_ext, remap_note = resolve_transcode_out_ext(requested_ext, item, encoder)
@@ -1376,7 +1386,7 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
         notes = [n for n in (remap_note, audio_note) if n]
         if notes:
             log(f"[转换] {'；'.join(notes)} job={job_id}")
-        _convert_job_update(job_id, status="running", msg="正在分析片源…", percent=0)
+        convert_job_update(job_id, status="running", msg="正在分析片源…", percent=0)
         input_args, out_dir, tmp_path, duration_hint = _prepare_convert_input(item)
         src = resolve_item_rel(item, item.get("rel") or "")
         info = {}
@@ -1404,7 +1414,7 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
         if requested_fps:
             target = normalize_target_fps(fps, requested_fps) if fps else int(requested_fps)
             if fps and not target:
-                _convert_job_update(
+                convert_job_update(
                     job_id,
                     status="error",
                     msg=f"目标帧率必须低于源帧率（源 {fps}）",
@@ -1417,7 +1427,7 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
             scale_ref_height = width
         scale = normalize_scale(requested_scale, scale_ref_height)
         if requested_scale in (720, 1080) and not scale:
-            _convert_job_update(
+            convert_job_update(
                 job_id,
                 status="error",
                 msg="源画面已小于所选分辨率",
@@ -1432,8 +1442,8 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
             except (TypeError, ValueError):
                 duration_hint = None
         item_root = root_for_item(item)
-        if not _path_under_root(out_dir, item_root):
-            _convert_job_update(job_id, status="error", msg="输出目录不在扫描根下", percent=0)
+        if not path_under_root(out_dir, item_root):
+            convert_job_update(job_id, status="error", msg="输出目录不在扫描根下", percent=0)
             return
         suffix = _transcode_stem_suffix(
             encoder=encoder,
@@ -1443,16 +1453,16 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
             audio_encoder=audio_encoder,
             rotate=rotate,
         )
-        src_name = _transcode_output_base_name(item, src)
+        src_name = transcode_output_base_name(item, src)
         out_stem = f"{src_name}_{suffix}" if suffix else src_name
-        out_path = _unique_out_path(out_dir, out_stem, f".{out_ext}")
+        out_path = unique_out_path(out_dir, out_stem, f".{out_ext}")
         raw_stem = (src.stem if src else "") or Path(item.get("filename") or "").stem
         log(
             f"[转码命名] job={job_id} kind={item.get('kind') or '-'} "
             f"src_stem={raw_stem or '-'} → base={src_name} out={out_path.name}"
         )
-        if not _path_under_root(out_path, item_root):
-            _convert_job_update(job_id, status="error", msg="输出路径非法", percent=0)
+        if not path_under_root(out_path, item_root):
+            convert_job_update(job_id, status="error", msg="输出路径非法", percent=0)
             return
         force_reencode = src_ext in RM_EXTS or bool(rotate)
         msg_bits = []
@@ -1470,7 +1480,7 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
                 "aac": "AAC", "mp3": "MP3", "opus": "Opus", "ac3": "AC-3",
             }.get(audio_encoder, audio_encoder))
         note_text = "；".join(notes)
-        _convert_job_update(
+        convert_job_update(
             job_id,
             status="running",
             msg=("开始转换（" + " ".join(msg_bits) + "）…")
@@ -1498,9 +1508,9 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
             force_reencode=force_reencode,
         )
         if ok:
-            added = _register_converted_mp4(out_path, item)
+            added = register_converted_mp4(out_path, item)
             extra = f"；{note_text}" if note_text else ""
-            _convert_job_update(
+            convert_job_update(
                 job_id,
                 status="done",
                 msg=f"已生成并加入片库：{out_path.name}{extra}",
@@ -1509,25 +1519,25 @@ def _transcode_worker(job_id: str, vid: str, root: str | None = None) -> None:
                 added_id=(added or {}).get("id") or "",
             )
             log(f"[转换] 完成 job={job_id} {vid} → {out_path}")
-        elif msg == "已取消" or _convert_job_cancelled(job_id):
+        elif msg == "已取消" or convert_job_cancelled(job_id):
             try:
                 out_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
         else:
             try:
                 if out_path.exists() and out_path.stat().st_size == 0:
                     out_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            fail = _humanize_ffmpeg_err(msg, src_ext=src_ext)
-            _convert_job_update(job_id, status="error", msg=fail[:500] or "转换失败", percent=0)
+            fail = humanize_ffmpeg_err(msg, src_ext=src_ext)
+            convert_job_update(job_id, status="error", msg=fail[:500] or "转换失败", percent=0)
     except Exception as e:
-        if _convert_job_cancelled(job_id):
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+        if convert_job_cancelled(job_id):
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
         else:
-            _convert_job_update(job_id, status="error", msg=str(e), percent=0)
+            convert_job_update(job_id, status="error", msg=str(e), percent=0)
         log(f"[转换] 异常 job={job_id} vid={vid}: {e}")
     finally:
         if tmp_path:
@@ -1546,27 +1556,27 @@ def _fps30_worker(job_id: str, vid: str, root: str | None = None) -> None:
         item = find_video_by_id(vid, prefer_root=root)
         if not item:
             log(f"[帧率转码] 失败：未找到视频 job={job_id} vid={vid}")
-            _convert_job_update(job_id, status="error", msg="未找到视频", percent=0)
+            convert_job_update(job_id, status="error", msg="未找到视频", percent=0)
             return
         ffmpeg = STATE.get("ffmpeg")
         if not ffmpeg:
             log(f"[帧率转码] 失败：无 ffmpeg job={job_id}")
-            _convert_job_update(job_id, status="error", msg="未找到 ffmpeg", percent=0)
+            convert_job_update(job_id, status="error", msg="未找到 ffmpeg", percent=0)
             return
-        if _convert_job_cancelled(job_id):
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+        if convert_job_cancelled(job_id):
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
             return
         kind = item.get("kind") or ""
         if kind in ("m3u8", "ts_set") or (item.get("ext") or "").lower() == ".m3u8":
             log(f"[帧率转码] 失败：流媒体 job={job_id} kind={kind}")
-            _convert_job_update(job_id, status="error", msg="流媒体请先转成文件后再做帧率转码", percent=0)
+            convert_job_update(job_id, status="error", msg="流媒体请先转成文件后再做帧率转码", percent=0)
             return
         src = resolve_item_rel(item, item.get("rel") or "")
         if not src or not src.is_file():
             log(f"[帧率转码] 失败：源文件不存在 job={job_id} src={src}")
-            _convert_job_update(job_id, status="error", msg="源文件不存在", percent=0)
+            convert_job_update(job_id, status="error", msg="源文件不存在", percent=0)
             return
-        _convert_job_update(job_id, status="running", msg="正在检测分辨率/帧率…", percent=0)
+        convert_job_update(job_id, status="running", msg="正在检测分辨率/帧率…", percent=0)
         info = probe_media_info(
             ffmpeg,
             src,
@@ -1576,7 +1586,7 @@ def _fps30_worker(job_id: str, vid: str, root: str | None = None) -> None:
         )
         if not info.get("ok"):
             log(f"[帧率转码] 探测失败 job={job_id} err={info.get('err')}")
-            _convert_job_update(job_id, status="error", msg=info.get("err") or "无法读取文件", percent=0)
+            convert_job_update(job_id, status="error", msg=info.get("err") or "无法读取文件", percent=0)
             return
         _apply_probe_to_item(
             item,
@@ -1595,7 +1605,7 @@ def _fps30_worker(job_id: str, vid: str, root: str | None = None) -> None:
         )
         if not is_2k_or_4k(width, height):
             log(f"[帧率转码] 拒绝：非 2K/4K job={job_id} {width}x{height}")
-            _convert_job_update(
+            convert_job_update(
                 job_id,
                 status="error",
                 msg=f"仅支持 2K/4K（当前 {width or '?'}x{height or '?'}）",
@@ -1604,7 +1614,7 @@ def _fps30_worker(job_id: str, vid: str, root: str | None = None) -> None:
             return
         if not fps_can_halve_to_30(fps):
             log(f"[帧率转码] 拒绝：非 60/90/120 档 job={job_id} fps={fps}")
-            _convert_job_update(
+            convert_job_update(
                 job_id,
                 status="error",
                 msg=f"仅支持 60/90/120fps 源（当前 {fps or '?'} fps）",
@@ -1614,7 +1624,7 @@ def _fps30_worker(job_id: str, vid: str, root: str | None = None) -> None:
         target = normalize_target_fps(fps, requested, default=30)
         if not target:
             log(f"[帧率转码] 拒绝：目标帧率无效 job={job_id} src={fps} want={requested}")
-            _convert_job_update(
+            convert_job_update(
                 job_id,
                 status="error",
                 msg=f"目标帧率必须低于源帧率（源 {fps or '?'}）",
@@ -1635,22 +1645,22 @@ def _fps30_worker(job_id: str, vid: str, root: str | None = None) -> None:
             log(f"[帧率转码] 警告：未探测到时长，进度只能显示已处理时间 job={job_id}")
         out_dir = src.parent
         item_root = root_for_item(item)
-        if not _path_under_root(out_dir, item_root):
+        if not path_under_root(out_dir, item_root):
             log(f"[帧率转码] 拒绝：输出目录越界 job={job_id} out_dir={out_dir}")
-            _convert_job_update(job_id, status="error", msg="输出目录不在扫描根下", percent=0)
+            convert_job_update(job_id, status="error", msg="输出目录不在扫描根下", percent=0)
             return
         fps_label = int(round(float(fps))) if fps else 60
         base_name = f"{src.stem}_{fps_label}to{target}fps"
-        out_path = _unique_out_path(out_dir, base_name, ".mp4")
-        if not _path_under_root(out_path, item_root):
+        out_path = unique_out_path(out_dir, base_name, ".mp4")
+        if not path_under_root(out_path, item_root):
             log(f"[帧率转码] 拒绝：输出路径非法 job={job_id} out={out_path}")
-            _convert_job_update(job_id, status="error", msg="输出路径非法", percent=0)
+            convert_job_update(job_id, status="error", msg="输出路径非法", percent=0)
             return
-        if _convert_job_cancelled(job_id):
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+        if convert_job_cancelled(job_id):
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
             return
         log(f"[帧率转码] 开始转码 job={job_id} {fps_label}→{target} out={out_path.name}")
-        _convert_job_update(
+        convert_job_update(
             job_id,
             status="running",
             msg=f"开始帧率转码（{fps_label}→{target} fps）…",
@@ -1667,8 +1677,8 @@ def _fps30_worker(job_id: str, vid: str, root: str | None = None) -> None:
             target_fps=target,
         )
         if ok:
-            added = _register_converted_mp4(out_path, item)
-            _convert_job_update(
+            added = register_converted_mp4(out_path, item)
+            convert_job_update(
                 job_id,
                 status="done",
                 msg=f"已生成 {target}fps 版本并加入片库：{out_path.name}",
@@ -1677,13 +1687,13 @@ def _fps30_worker(job_id: str, vid: str, root: str | None = None) -> None:
                 added_id=(added or {}).get("id") or "",
             )
             log(f"[帧率转码] 完成 job={job_id} {vid} → {out_path}")
-        elif msg == "已取消" or _convert_job_cancelled(job_id):
+        elif msg == "已取消" or convert_job_cancelled(job_id):
             try:
                 out_path.unlink(missing_ok=True)
             except OSError:
                 pass
             log(f"[帧率转码] 已取消 job={job_id}")
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
         else:
             try:
                 if out_path.exists() and out_path.stat().st_size == 0:
@@ -1691,12 +1701,12 @@ def _fps30_worker(job_id: str, vid: str, root: str | None = None) -> None:
             except OSError:
                 pass
             log(f"[帧率转码] 转码失败 job={job_id} msg={msg[:200] if msg else ''}")
-            _convert_job_update(job_id, status="error", msg=msg[:500] or "帧率转码失败", percent=0)
+            convert_job_update(job_id, status="error", msg=msg[:500] or "帧率转码失败", percent=0)
     except Exception as e:
-        if _convert_job_cancelled(job_id):
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+        if convert_job_cancelled(job_id):
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
         else:
-            _convert_job_update(job_id, status="error", msg=str(e), percent=0)
+            convert_job_update(job_id, status="error", msg=str(e), percent=0)
         log(f"[帧率转码] 异常 job={job_id} vid={vid}: {e}")
 
 
@@ -1704,35 +1714,35 @@ def _fix_audio_worker(job_id: str, vid: str, root: str | None = None) -> None:
     try:
         item = find_video_by_id(vid, prefer_root=root)
         if not item:
-            _convert_job_update(job_id, status="error", msg="未找到视频", percent=0)
+            convert_job_update(job_id, status="error", msg="未找到视频", percent=0)
             return
         ffmpeg = STATE.get("ffmpeg")
         if not ffmpeg:
-            _convert_job_update(job_id, status="error", msg="未找到 ffmpeg", percent=0)
+            convert_job_update(job_id, status="error", msg="未找到 ffmpeg", percent=0)
             return
-        if _convert_job_cancelled(job_id):
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+        if convert_job_cancelled(job_id):
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
             return
         kind = item.get("kind") or ""
         if kind in ("m3u8", "ts_set") or (item.get("ext") or "").lower() == ".m3u8":
-            _convert_job_update(job_id, status="error", msg="流媒体请用「转成 MP4」", percent=0)
+            convert_job_update(job_id, status="error", msg="流媒体请用「转成 MP4」", percent=0)
             return
         src = resolve_item_rel(item, item.get("rel") or "")
         if not src or not src.is_file():
-            _convert_job_update(job_id, status="error", msg="源文件不存在", percent=0)
+            convert_job_update(job_id, status="error", msg="源文件不存在", percent=0)
             return
-        _convert_job_update(job_id, status="running", msg="正在检测音频…", percent=0)
+        convert_job_update(job_id, status="running", msg="正在检测音频…", percent=0)
         info = probe_media_info(ffmpeg, src)
         if not info.get("ok"):
-            _convert_job_update(job_id, status="error", msg=info.get("err") or "无法读取文件", percent=0)
+            convert_job_update(job_id, status="error", msg=info.get("err") or "无法读取文件", percent=0)
             return
         _apply_probe_to_item(item, info)
         ac = (info.get("audio_codec") or "").strip()
         if not ac:
-            _convert_job_update(job_id, status="error", msg="没有音轨，无法修复", percent=0)
+            convert_job_update(job_id, status="error", msg="没有音轨，无法修复", percent=0)
             return
         if not info.get("audio_hard"):
-            _convert_job_update(
+            convert_job_update(
                 job_id,
                 status="error",
                 msg=f"音频已是浏览器友好格式（{ac}），无需修复",
@@ -1747,18 +1757,18 @@ def _fix_audio_worker(job_id: str, vid: str, root: str | None = None) -> None:
                 duration_hint = None
         out_dir = src.parent
         item_root = root_for_item(item)
-        if not _path_under_root(out_dir, item_root):
-            _convert_job_update(job_id, status="error", msg="输出目录不在扫描根下", percent=0)
+        if not path_under_root(out_dir, item_root):
+            convert_job_update(job_id, status="error", msg="输出目录不在扫描根下", percent=0)
             return
         base_name = f"{src.stem}_browser"
         out_path = _unique_mp4_path(out_dir, base_name)
-        if not _path_under_root(out_path, item_root):
-            _convert_job_update(job_id, status="error", msg="输出路径非法", percent=0)
+        if not path_under_root(out_path, item_root):
+            convert_job_update(job_id, status="error", msg="输出路径非法", percent=0)
             return
-        if _convert_job_cancelled(job_id):
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+        if convert_job_cancelled(job_id):
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
             return
-        _convert_job_update(
+        convert_job_update(
             job_id,
             status="running",
             msg=f"开始修复声音（{ac} → aac）…",
@@ -1767,8 +1777,8 @@ def _fix_audio_worker(job_id: str, vid: str, root: str | None = None) -> None:
         )
         ok, msg = _run_ffmpeg_fix_audio(job_id, ffmpeg, src, out_path, duration_hint)
         if ok:
-            added = _register_converted_mp4(out_path, item)
-            _convert_job_update(
+            added = register_converted_mp4(out_path, item)
+            convert_job_update(
                 job_id,
                 status="done",
                 msg=f"已生成浏览器可播版并加入片库：{out_path.name}",
@@ -1777,22 +1787,22 @@ def _fix_audio_worker(job_id: str, vid: str, root: str | None = None) -> None:
                 added_id=(added or {}).get("id") or "",
             )
             log(f"[修声音] 完成 {vid} → {out_path}")
-        elif msg == "已取消" or _convert_job_cancelled(job_id):
+        elif msg == "已取消" or convert_job_cancelled(job_id):
             try:
                 out_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
         else:
             try:
                 if out_path.exists() and out_path.stat().st_size == 0:
                     out_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            _convert_job_update(job_id, status="error", msg=msg[:500] or "修复失败", percent=0)
+            convert_job_update(job_id, status="error", msg=msg[:500] or "修复失败", percent=0)
     except Exception as e:
-        if _convert_job_cancelled(job_id):
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+        if convert_job_cancelled(job_id):
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
         else:
-            _convert_job_update(job_id, status="error", msg=str(e), percent=0)
+            convert_job_update(job_id, status="error", msg=str(e), percent=0)
         log(f"[修声音] 任务失败 {vid}: {e}")

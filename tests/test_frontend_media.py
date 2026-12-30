@@ -4,21 +4,18 @@ from __future__ import annotations
 import shutil
 import subprocess
 import unittest
-from pathlib import Path
+
+from tests.index_html_js import extract_index_js, read_index_html
 
 
 @unittest.skipUnless(shutil.which("node"), "node unavailable")
 class FrontendMediaTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.page = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text(encoding="utf-8")
+        cls.page = read_index_html()
 
-    def run_js(self, spans, script):
-        def extract(start, end):
-            pos = self.page.index(start)
-            return self.page[pos:self.page.index(end, pos)]
-
-        helpers = "\n".join(extract(*span) for span in spans)
+    def run_js(self, names, script):
+        helpers = extract_index_js(self.page, *names)
         result = subprocess.run(
             ["node"], input='const assert = require("node:assert/strict");\n' + helpers
             + "\n(async () => {\n" + script + '\nconsole.log("ok");\n})();',
@@ -30,10 +27,17 @@ class FrontendMediaTests(unittest.TestCase):
     def test_hls_retry_switch_and_resume(self):
         self.assertNotIn('<script src="https://cdn.jsdelivr.net/npm/hls.js', self.page)
         self.run_js([
-            ("let hlsPlayer =", "function playbackQuery("),
-            ("function setPlayerCurrentTime(", "function destroyHls("),
-            ("function destroyHls(", "function stopConvertPoll("),
-            ("function formatResumeTime(", "function openPlayer("),
+            "hlsPlayer",
+            "hlsLoadPromise",
+            "hlsRequestSeq",
+            "currentPlayId",
+            "mediaErrorFields",
+            "setPlayerCurrentTime",
+            "destroyHls",
+            "ensureHlsLoaded",
+            "playHls",
+            "formatResumeTime",
+            "resumePlayback",
         ], r"""
 globalThis.window = {};
 globalThis.clientLog = () => {};
@@ -107,8 +111,12 @@ assert.equal(failures, 2);
 
     def test_thumb_lru_releases_after_pending_consumers(self):
         self.run_js([
-            ("const THUMB_CACHE_LIMIT =", "const thumbRequests ="),
-            ("function rememberThumbObjectUrl(", "function thumbUrlFor("),
+            "THUMB_CACHE_LIMIT",
+            "thumbObjectUrls",
+            "rememberThumbObjectUrl",
+            "forgetThumbObjectUrl",
+            "displayThumbObjectUrl",
+            "applyCachedThumb",
         ], r"""
 const revoked = [];
 URL.revokeObjectURL = src => revoked.push(src);
@@ -138,12 +146,32 @@ assert.equal(thumbObjectUrls.get("1").src, "blob:replacement");
 
     def test_manual_cover_replacement_during_shared_download(self):
         self.run_js([
-            ("const THUMB_CACHE_LIMIT =", "function thumbIdFromUrl("),
-            ("function rememberThumbObjectUrl(", "function thumbnailFailureIsCurrent("),
-            ("function queueThumb(", "const THUMB_MAX_FAST_ATTEMPTS ="),
-            ("function fetchThumbBlob(", "function thumbLoadReady("),
-            ("function requestThumbReload(", "function countGridThumbPending("),
-            ("function applyCoverLocally(", "let coverSeekBusy ="),
+            "THUMB_PENDING_SRC",
+            "THUMB_CONCURRENCY",
+            "THUMB_CACHE_LIMIT",
+            "thumbObjectUrls",
+            "thumbRequests",
+            "thumbWait",
+            "thumbBusy",
+            "thumbIdFromUrl",
+            "thumbPermanentlyFailed",
+            "clearThumbGaveUp",
+            "rememberThumbObjectUrl",
+            "forgetThumbObjectUrl",
+            "displayThumbObjectUrl",
+            "applyThumbGaveUpDom",
+            "applyCachedThumb",
+            "thumbUrlFor",
+            "queueThumb",
+            "pumpThumbs",
+            "fetchThumbBlob",
+            "startThumb",
+            "thumbLoadReady",
+            "thumbLoadGiveUp",
+            "thumbLoadFailed",
+            "logThumbDiag",
+            "requestThumbReload",
+            "applyCoverLocally",
         ], r"""
 const pending = [];
 globalThis.fetch = (url, opts) => {
@@ -185,8 +213,8 @@ assert.equal(thumbObjectUrls.get(url).src, "blob:new");
 
     def test_thumb_requests_share_only_in_flight(self):
         self.run_js([
-            ("const thumbRequests =", "const thumbWait ="),
-            ("function fetchThumbBlob(", "function startThumb("),
+            "thumbRequests",
+            "fetchThumbBlob",
         ], r"""
 const url = "/thumb/id?v=0&defer=1&root=D";
 const requests = [];

@@ -143,7 +143,7 @@ class MetadataSettingsTests(unittest.TestCase):
                         },
                     ) as probe,
                     mock.patch.object(web, "save_library_item"),
-                    mock.patch.object(web, "_local_path_for_item", return_value=None),
+                    mock.patch.object(web, "resolve_local_path", return_value=None),
                 ):
                     response = web.app.test_client().get("/api/info/video-id")
                 self.assertEqual(response.status_code, 200)
@@ -182,7 +182,7 @@ class MetadataSettingsTests(unittest.TestCase):
                         return_value={"ok": True, "duration": 9.0},
                     ) as probe,
                     mock.patch.object(web, "save_library_item"),
-                    mock.patch.object(web, "_local_path_for_item", return_value=None),
+                    mock.patch.object(web, "resolve_local_path", return_value=None),
                 ):
                     response = web.app.test_client().get("/api/info/video-id")
                 self.assertEqual(response.status_code, 200)
@@ -225,7 +225,7 @@ class MetadataSettingsTests(unittest.TestCase):
             with (
                 mock.patch.object(web, "find_video_by_id", return_value=item),
                 mock.patch.object(web, "probe_media_info") as probe,
-                mock.patch.object(web, "_local_path_for_item", return_value=None),
+                mock.patch.object(web, "resolve_local_path", return_value=None),
             ):
                 response = web.app.test_client().get("/api/info/video-id")
             self.assertEqual(response.status_code, 200)
@@ -279,7 +279,7 @@ class MetadataSettingsTests(unittest.TestCase):
                         },
                     ) as probe,
                     mock.patch.object(web, "save_library_item") as save,
-                    mock.patch.object(web, "_local_path_for_item", return_value=None),
+                    mock.patch.object(web, "resolve_local_path", return_value=None),
                 ):
                     response = web.app.test_client().get("/api/info/video-id")
                     save.assert_called_once_with(item, bump_gen=False)

@@ -288,6 +288,67 @@
       .ma, .mi { padding-bottom: max(14px, env(safe-area-inset-bottom)); }
       .mbar { padding-top: max(12px, env(safe-area-inset-top)); }
     }
+
+    /* 动效：与服务版 index.html 同一套曲线和节奏 */
+    :root {
+      --ease: cubic-bezier(.32, .72, 0, 1); --ease-exit: cubic-bezier(.4, 0, .6, 1);
+      --t-press: 60ms; --t-fast: 180ms; --t-base: 280ms; --t-exit: 160ms; --vg-move: 1;
+    }
+    .tag, .ch, .nav-toggle, .scope-filter-btn, .mbar button, .ma button, #seriesModalList button {
+      transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
+        color var(--t-fast) var(--ease), scale var(--t-fast) var(--ease);
+    }
+    .tag:active, .nav-toggle:active, .scope-filter-btn:active, .mbar button:active, .ma button:active {
+      scale: .96; transition-duration: var(--t-press);
+    }
+    .card { transition: border-color var(--t-fast) var(--ease), transform var(--t-base) var(--ease), scale var(--t-fast) var(--ease); }
+    .card:active, #seriesModalList button:active { scale: .98; transition-duration: var(--t-press); }
+    @media (hover: none) { .card:hover { transform: none; border-color: transparent; } }
+    input[type=search] {
+      transition: width var(--t-base) var(--ease), flex-basis var(--t-base) var(--ease), max-width var(--t-base) var(--ease),
+        border-color var(--t-fast) var(--ease), box-shadow var(--t-base) var(--ease), background-color var(--t-fast) var(--ease);
+    }
+    @keyframes vg-fade { from { opacity: 0; } }
+    .empty, .export-tip.show { animation: vg-fade var(--t-base) var(--ease); }
+    .scope-bar, .sticky-filter-row {
+      transition: opacity var(--t-fast) var(--ease), translate var(--t-fast) var(--ease), visibility var(--t-fast);
+    }
+    .sticky-filter-row { opacity: 0; translate: 0 calc(var(--vg-move) * 6px); }
+    .scope-sticky.is-stuck.has-filter-row .sticky-filter-row { opacity: 1; translate: 0 0; }
+    .scope-sticky.is-stuck.has-filter-row .scope-bar { opacity: 0; translate: 0 calc(var(--vg-move) * -6px); }
+    .modal {
+      opacity: 0; pointer-events: none;
+      transition: opacity var(--t-exit) var(--ease-exit), display var(--t-exit) allow-discrete;
+    }
+    .modal.open { opacity: 1; pointer-events: auto; transition-duration: var(--t-base); transition-timing-function: var(--ease); }
+    .modal > .player, .modal > #seriesModalList { scale: calc(1 - var(--vg-move) * .04); transition: scale var(--t-exit) var(--ease-exit); }
+    .modal.open > .player, .modal.open > #seriesModalList { scale: 1; transition: scale var(--t-base) var(--ease); }
+    @starting-style {
+      .modal.open { opacity: 0; }
+      .modal.open > .player, .modal.open > #seriesModalList { scale: calc(1 - var(--vg-move) * .1); }
+    }
+    .btn-done { position: relative; color: transparent !important; }
+    .btn-done::after {
+      content: ""; position: absolute; left: 50%; top: 50%; width: 12px; height: 6px;
+      border: solid var(--accent); border-width: 0 0 2px 2px; translate: -50% -70%; rotate: -45deg;
+      animation: vg-check var(--t-base) var(--ease);
+    }
+    @keyframes vg-check { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 -4px 0); } }
+    @media (max-width: 800px) {
+      aside { visibility: hidden; transition: transform var(--t-base) var(--ease), visibility var(--t-base); }
+      aside.open { visibility: visible; }
+      .nav-scrim { display: none; opacity: 0; transition: opacity var(--t-base) var(--ease), display var(--t-base) allow-discrete; }
+      .nav-scrim.show { display: block; opacity: 1; }
+      @starting-style { .nav-scrim.show { opacity: 0; } }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      :root { --vg-move: 0; }
+      *, *::before, *::after {
+        transition-property: opacity, color, background-color, border-color, visibility, display !important;
+      }
+      .card:hover { transform: none; }
+      .tag:active, .card:active { scale: 1 !important; }
+    }
   </style>
 </head>
 <body>
@@ -1057,6 +1118,10 @@
         const text = path || fileUrl;
         try {
           await navigator.clipboard.writeText(text);
+          const copyBtn = $("btnCopyPath");
+          clearTimeout(copyBtn._doneTimer);
+          copyBtn.classList.add("btn-done");
+          copyBtn._doneTimer = setTimeout(() => copyBtn.classList.remove("btn-done"), 1200);
           $("minfo").textContent = "已复制路径：\n" + text;
         } catch (_) {
           prompt("复制路径：", text);
@@ -1228,9 +1293,51 @@
         io.observe(filters);
       }
       btn.addEventListener("click", () => {
-        filters.scrollIntoView({ behavior: "smooth", block: "start" });
+        filters.scrollIntoView({ behavior: reduceMotion.matches ? "auto" : "smooth", block: "start" });
       });
     }
+
+    // 动效：只改 opacity / translate / 颜色
+    const EASE = "cubic-bezier(.32,.72,0,1)";
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    function animateIn(el, from, duration) {
+      if (!el || !el.animate) return;
+      if (reduceMotion.matches) {
+        if (!("opacity" in from)) return;
+        from = { opacity: from.opacity };
+      }
+      el.animate([{ ...from, offset: 0 }], { duration: duration || 180, easing: EASE });
+    }
+    // 换了筛选才淡入网格；滚动重绘不动
+    let gridKey = null;
+    function animateGridChange() {
+      const key = JSON.stringify([state.cat, state.folder, state.folderAll, state.genre, state.ext, state.q, state.sort, state.view]);
+      if (gridKey !== null && gridKey !== key) animateIn($("grid"), { opacity: 0, translate: "0 8px" }, 280);
+      gridKey = key;
+    }
+    // 每张图只在第一次解码时淡入，虚拟列表重绘时直接显示
+    const shownThumbs = new Set();
+    $("grid").addEventListener("load", (e) => {
+      const src = e.target.getAttribute && e.target.getAttribute("src");
+      if (!src || shownThumbs.has(src)) return;
+      shownThumbs.add(src);
+      animateIn(e.target, { opacity: 0 }, 280);
+    }, true);
+    // 筛选项整段重绘：新选中项的底色过渡进来
+    ["channels", "sortTags", "viewTags", "genreTags", "extTags", "subFolderRows"].forEach((id) => {
+      let active = null;
+      new MutationObserver(() => {
+        const next = new Set();
+        $(id).querySelectorAll(".active").forEach((node) => {
+          const key = JSON.stringify(node.dataset);
+          if (active && active.size && !active.has(key)) {
+            animateIn(node, { backgroundColor: "transparent", borderColor: "transparent" });
+          }
+          next.add(key);
+        });
+        active = next;
+      }).observe($(id), { childList: true, subtree: true });
+    });
 
     function refresh() {
       let catList = categoryVideos();
@@ -1249,6 +1356,7 @@
       renderExtTags(categoryVideos());
       renderSubTags(catList);
       renderStickyFilterRow();
+      animateGridChange();
       renderGrid();
       renderScopeBar();
     }

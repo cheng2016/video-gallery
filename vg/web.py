@@ -64,7 +64,7 @@ from vg.config import (
 from vg.convert import default_transcode_out_ext, schedule_ffmpeg_rm_probe
 from vg.disk_libs import (
     cache_dir_for_item,
-    ensure_library,
+    load_library_from_index,
     memory_catalog_ready,
     offline_roots,
     read_root_library,
@@ -95,7 +95,6 @@ from vg.media import (
     scale_choices,
     make_thumbnail,
     make_item_thumbnail,
-    player_video_meta_pending,
     probe_media_info,
     save_thumbnail_jpeg,
 )
@@ -112,7 +111,13 @@ from vg.roots import (
 from vg.scan import start_scan
 from vg.search import parse_search_query, video_matches_query
 from vg.series import collapse_to_series_cards, series_episodes
-from vg.state import STATE, catalog_writer_busy as is_catalog_writer_busy, video_query_cache_get, video_query_cache_put
+from vg.state import (
+    STATE,
+    catalog_writer_busy as is_catalog_writer_busy,
+    register_response_cache_invalidator,
+    video_query_cache_get,
+    video_query_cache_put,
+)
 from vg.taxonomy import ensure_video_taxonomy, taxonomy_facets_pair
 from vg.thumb_jobs import (
     THUMB_PRIORITY_VISIBLE,
@@ -404,180 +409,9 @@ def invalidate_response_caches(*, keep_tree: bool = False) -> None:
             "tree_payload_cache_invalidate",
         ):
             _tree_payload_cache.clear()
-    global _warm_generation
-    _warm_generation = None
 
 
-_warm_generation = None
-_warm_lock = threading.Lock()
-_warming = False
-_warm_enabled = False
-
-
-# 生产环境不做 L1 预热：真实请求常带偏好（例如 ext=.mp4），对不上预热 URL，
-# 只会偷走启动时的 CPU/磁盘。测试仍可直接打开或调用 warm_response_caches()。
-_WARM_DELAY_MS = 1200
-
-
-def enable_response_cache_warm(*, schedule: bool = True) -> None:
-    """测试或实验才打开的 L1 预热。生产环境不会启用。"""
-    global _warm_enabled
-    _warm_enabled = True
-    diagnostic_emit(
-        "INFO",
-        "response_cache_warm_enabled",
-        force=True,
-        lib_gen=int(STATE.get("lib_gen") or 0),
-        videos=len(STATE.get("videos") or []),
-        schedule=schedule,
-    )
-    if schedule:
-        schedule_response_cache_warm()
-
-
-def schedule_response_cache_warm() -> None:
-    """没调用过 enable_response_cache_warm() 就是空操作（仅测试）。"""
-    if not _warm_enabled:
-        return
-    gen = int(STATE.get("lib_gen") or 0)
-    videos_id = id(STATE.get("videos"))
-    delay_ms = int(_WARM_DELAY_MS)
-    diagnostic_emit(
-        "INFO",
-        "response_cache_warm_scheduled",
-        force=True,
-        lib_gen=gen,
-        videos=len(STATE.get("videos") or []),
-        delay_ms=delay_ms,
-    )
-
-    def run() -> None:
-        try:
-            time.sleep(max(0.0, delay_ms / 1000.0))
-            if STATE.get("scanning"):
-                diagnostic_emit(
-                    "INFO",
-                    "response_cache_warm_skipped",
-                    force=True,
-                    reason="scanning",
-                    scheduled_gen=gen,
-                    current_gen=int(STATE.get("lib_gen") or 0),
-                )
-                return
-            current_gen = int(STATE.get("lib_gen") or 0)
-            if current_gen != gen or id(STATE.get("videos")) != videos_id:
-                diagnostic_emit(
-                    "INFO",
-                    "response_cache_warm_skipped",
-                    force=True,
-                    reason="stale_snapshot",
-                    scheduled_gen=gen,
-                    current_gen=current_gen,
-                    videos_identity_changed=id(STATE.get("videos")) != videos_id,
-                )
-                return
-            warm_response_caches()
-        except Exception as exc:
-            diagnostic_error(
-                "response_cache_warm_thread_failed",
-                exc,
-                scheduled_gen=gen,
-            )
-
-    try:
-        threading.Thread(target=run, daemon=True, name="vg-warm-l1").start()
-    except Exception as exc:
-        diagnostic_error("response_cache_warm_thread_start_failed", exc, lib_gen=gen)
-
-
-def warm_response_caches() -> None:
-    """为默认首页和分类标签预先填好 L1 列表/目录树响应。"""
-    global _warm_generation, _warming
-    gen = int(STATE.get("lib_gen") or 0)
-    if gen <= 0 or STATE.get("scanning"):
-        diagnostic_emit(
-            "INFO",
-            "response_cache_warm_skipped",
-            force=diagnostic_full_logging_enabled(),
-            reason="invalid_generation" if gen <= 0 else "scanning",
-            lib_gen=gen,
-        )
-        return
-    with _warm_lock:
-        if _warming or _warm_generation == (gen, id(STATE.get("videos"))):
-            diagnostic_emit(
-                "INFO",
-                "response_cache_warm_skipped",
-                force=True,
-                reason="already_running" if _warming else "already_warm",
-                lib_gen=gen,
-            )
-            return
-        _warming = True
-    started = time.perf_counter()
-    warmed = 0
-    try:
-        categories = []
-        facets = STATE.get("facets") or {}
-        for row in facets.get("categories") or []:
-            name = str(row.get("id") or row.get("name") or "").strip()
-            if name and name not in ("__root__", "__all__"):
-                categories.append(name)
-        for key in (STATE.get("by_category") or {}):
-            name = str(key or "").strip()
-            if name and name not in categories and name not in ("__root__", "__all__"):
-                categories.append(name)
-        queries = [
-            f"/api/tree?gen={gen}",
-            f"/api/videos?sort=mtime_desc&view=flat&gen={gen}&offset=0&limit=20",
-        ]
-        from urllib.parse import quote
-        for name in categories[:12]:
-            queries.append(
-                f"/api/videos?sort=mtime_desc&view=flat&gen={gen}&offset=0&limit=20"
-                f"&category={quote(name)}"
-            )
-        diagnostic_emit(
-            "INFO",
-            "response_cache_warm_begin",
-            force=True,
-            lib_gen=gen,
-            queries=len(queries),
-            categories=len(categories[:12]),
-        )
-        client = app.test_client()
-        for path in queries:
-            try:
-                response = client.get(path)
-                if response.status_code != 200:
-                    diagnostic_emit(
-                        "WARN",
-                        "response_cache_warm_request_bad_status",
-                        force=True,
-                        path=path,
-                        status=response.status_code,
-                        lib_gen=gen,
-                    )
-                    continue
-                warmed += 1
-            except Exception as exc:
-                diagnostic_error("response_cache_warm_request_failed", exc, path=path)
-        _warm_generation = (gen, id(STATE.get("videos")))
-        diagnostic_perf(
-            "response_cache_warm",
-            (time.perf_counter() - started) * 1000.0,
-            force=True,
-            queries=warmed,
-            requested_queries=len(queries),
-            failed_queries=len(queries) - warmed,
-            categories=len(categories[:12]),
-            lib_gen=gen,
-        )
-    except Exception as exc:
-        diagnostic_error("response_cache_warm_failed", exc)
-    finally:
-        with _warm_lock:
-            _warming = False
+register_response_cache_invalidator(invalidate_response_caches)
 
 
 def _ensure_duration_h(row: dict) -> None:
@@ -1669,7 +1503,7 @@ def api_videos_by_ids():
     if not isinstance(hints, dict):
         hints = {}
 
-    # Collect root hints for offline reporting.  Do NOT eagerly ensure_library
+    # Collect root hints for offline reporting.  Do NOT eagerly load_library_from_index
     # here: metadata enrichment holds disk_libs + SQLite write locks while
     # upserting, and soft-refresh by-ids used to wait minutes on that lock,
     # starving waitress threads so tag clicks looked dead.  find_video_by_id
@@ -1697,7 +1531,7 @@ def api_videos_by_ids():
         for root in roots_needed:
             if memory_catalog_ready(root):
                 continue
-            ensure_library(root)
+            load_library_from_index(root)
         if roots_needed and all(memory_catalog_ready(root) for root in roots_needed):
             ensure_skipped = True
     ensure_ms = (time.perf_counter() - t_ensure) * 1000.0
@@ -2987,7 +2821,7 @@ def thumb(vid: str):
             if served is not None:
                 return served
 
-    # 带了根提示但文件还没好：延迟加载的卡片不能堵在 ensure_library 或全库搜索上。
+    # 带了根提示但文件还没好：延迟加载的卡片不能堵在 load_library_from_index 或全库搜索上。
     if prefer_root and defer:
         note_frontend_activity(0.8, source=f"thumb_deferred:{prefer_root[:40]}")
         item = None
@@ -3527,7 +3361,7 @@ def api_info(vid: str):
     prefer_root = (request.args.get("root") or "").strip() or None
     diagnostic_call("api_info", video_id=vid, root=prefer_root)
     if prefer_root:
-        ensure_library(prefer_root)
+        load_library_from_index(prefer_root)
     item = find_video_by_id(vid, prefer_root=prefer_root)
     if not item:
         _playback_route_failure("api_info", "video_not_found", vid, root=prefer_root)
@@ -3594,9 +3428,6 @@ def api_info(vid: str):
                 metadata_changed = True
     elif not STATE.get("ffmpeg") and (inc_duration or inc_audio or inc_video):
         log(f"[媒体探测] 跳过：未找到 ffmpeg vid={vid}")
-    elif player_video_meta_pending(vid, prefer_root or item.get("_lib_root") or item.get("root")):
-        probe_pending = True
-        log(f"[媒体探测] 后台进行中 vid={vid}")
     else:
         log(
             f"[媒体探测] 使用缓存 vid={vid} "
@@ -3620,7 +3451,7 @@ def api_info(vid: str):
             )
     payload = {k: v for k, v in item.items() if k not in ("_q", "_q_sig", "segments", "_lib_root", "_lib_cache")}
     # 本地路径（供复制 / 系统播放器）
-    local = _local_path_for_item(item)
+    local = resolve_local_path(item)
     payload["path"] = str(local) if local else ""
     if item.get("_lib_root"):
         payload["root"] = item["_lib_root"]
@@ -3740,11 +3571,6 @@ def api_info(vid: str):
     return jsonify(payload)
 
 
-def _local_path_for_item(item: dict) -> Path | None:
-    """Compatibility wrapper for local-item actions still hosted in web.py."""
-    return resolve_local_path(item)
-
-
 def _client_play_url(vid: str, item: dict, prefer_root: str | None) -> str:
     """另一台设备能在自己的播放器里打开的绝对 HTTP 地址。"""
     from urllib.parse import quote
@@ -3775,7 +3601,7 @@ def api_local(vid: str):
     if not item:
         return jsonify({"ok": False, "msg": "未找到视频"}), 404
     action = (data.get("action") or "path").strip().lower()
-    path = _local_path_for_item(item)
+    path = resolve_local_path(item)
     if not path:
         return jsonify({"ok": False, "msg": "文件不存在"}), 404
     path_str = str(path)
@@ -3869,7 +3695,7 @@ def _paths_for_delete(item: dict) -> list[Path]:
             if p and p.is_file():
                 out.append(p)
         return out
-    p = _local_path_for_item(item)
+    p = resolve_local_path(item)
     return [p] if p and p.is_file() else []
 
 

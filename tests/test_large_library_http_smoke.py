@@ -425,7 +425,7 @@ def print_report(report: dict) -> None:
     if ensure_row and ensure_row["ms"] > 500:
         print(
             f"\nWatch: by_ids_20_with_ensure={ensure_row['ms']:.0f}ms "
-            "(ensure_library still expensive even when disk_libs is mounted)."
+            "(load_library_from_index still expensive even when disk_libs is mounted)."
         )
     print(
         "\nNote: this harness does NOT walk a real 6000-file disk or run ffmpeg.\n"
@@ -450,7 +450,7 @@ class LargeLibraryHttpSmokeTests(unittest.TestCase):
 
 class EnsureLibraryMemoryHitTests(unittest.TestCase):
     def test_ensure_skips_archive_when_disk_libs_already_ready(self) -> None:
-        from vg.disk_libs import ensure_library
+        from vg.disk_libs import load_library_from_index
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -465,7 +465,7 @@ class EnsureLibraryMemoryHitTests(unittest.TestCase):
             }
             try:
                 with mock.patch("vg.disk_libs.archive_current_library") as arch:
-                    self.assertTrue(ensure_library(root_s))
+                    self.assertTrue(load_library_from_index(root_s))
                     arch.assert_not_called()
             finally:
                 STATE.update(old)

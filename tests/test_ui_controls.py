@@ -3,19 +3,19 @@ import json
 import subprocess
 import unittest
 
+from tests.index_html_js import extract_css_rule, extract_index_decl, extract_index_js, read_index_html
+
 
 def card_refresh_fixture_script():
-    html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
-    functions = []
-    for start, end in [
-        ("function videoLocationKey(", "function pruneDeletedVideos("),
-        ("function pruneDeletedVideos(", "function applyDurationBadgesFromLoaded("),
-        ("function mergeLoadedVideoMeta(", "function syncCardDurationBadge("),
-        ("async function refreshLoadedCardMeta(", "function cardHtml("),
-        ("async function loadMore(", "function syncLanShareUi("),
-    ]:
-        functions.append(start + html.split(start, 1)[1].split(end, 1)[0])
-    return "\n".join(functions) + r'''
+    functions = extract_index_js(
+        read_index_html(),
+        "videoLocationKey",
+        "pruneDeletedVideos",
+        "mergeLoadedVideoMeta",
+        "refreshLoadedCardMeta",
+        "loadMore",
+    )
+    return functions + r'''
 let state, refreshToken, loadingMore = false, loadMoreCallCount = 0, loadMoreAbortCount = 0;
 const LOADED_META_FIELDS = ["duration_h", "has_thumb", "bad"];
 const logs = [], checks = [];
@@ -137,31 +137,33 @@ runCardRefreshChecks().then(result => console.log(JSON.stringify(result))).catch
 
 
 def history_thumbnail_fixture_script(scenario):
-    html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
-    functions = []
-    for start, end in [
-        ("function loadPlayProgressMap(", "function playProgressThreshold("),
-        ("function playProgressThreshold(", "function playProgressNearEnd("),
-        ("function playProgressNearEnd(", "function getPlayProgress("),
-        ("function getPlayProgress(", "function getPlayRow("),
-        ("function historyHints(", "function beginPlaybackOperation("),
-        ("function historyEntries(", "async function renderContinueBar("),
-        ("async function renderContinueBar(", "    loadUiPrefs();"),
-        ("function thumbUrlFor(", "function resetThumbQueue("),
-        ("function watchThumbs(", "function queueThumb("),
-        ("function applyThumbGaveUpDom(", "function applyCachedThumb("),
-        ("function thumbLoadGiveUp(", "function thumbLoadFailed("),
-        ("function sameLibPath(", "    // === Sidebar / tags fingerprint helpers"),
-        ("function cardDurationLabel(", "    const LOADED_META_FIELDS"),
-        ("function cardHtml(", "function getVirtualCols("),
-        ("function formatResumeTime(", "function resumePlayback("),
-        ("function escapeHtml(", "    // events"),
-        ("function thumbHtml(", "function pickKeepId("),
-        ("function historyDayLabel(", "async function loadHistory("),
-        ("async function loadHistory(", "function closeHistoryModal("),
-    ]:
-        functions.append(start + html.split(start, 1)[1].split(end, 1)[0])
-    return "\n".join(functions) + r'''
+    functions = extract_index_js(
+        read_index_html(),
+        "loadPlayProgressMap",
+        "playProgressThreshold",
+        "playProgressNearEnd",
+        "getPlayProgress",
+        "historyHints",
+        "historyEntries",
+        "renderContinueBar",
+        "thumbUrlFor",
+        "thumbnailFailureIsCurrent",
+        "lazyThumbMarkup",
+        "watchThumbs",
+        "applyThumbGaveUpDom",
+        "thumbLoadGiveUp",
+        "sameLibPath",
+        "libCacheKey",
+        "cardDurationLabel",
+        "cardHtml",
+        "formatResumeTime",
+        "escapeHtml",
+        "escapeAttr",
+        "thumbHtml",
+        "historyDayLabel",
+        "loadHistory",
+    )
+    return functions + r'''
 // Small in-memory DOM/storage fixture: no browser, server or real preferences.
 const checks = [], logs = [], requests = [], thumbnailRequests = [], pending = [];
 let storage = "", storageWrites = 0, nodes = {}, histKind = "resume", historyLoadVersion = 0;
@@ -540,15 +542,13 @@ class UiControlLayoutTests(unittest.TestCase):
         self.assertIn('id="probeVideoDuration"', settings)
         self.assertIn('id="probeVideoAudio"', settings)
         self.assertIn("反馈问题", settings)
-        self.assertIn("overflow: auto", html.split(".settings-panel .modal-info", 1)[1].split("}", 1)[0])
+        self.assertIn("overflow: auto", extract_css_rule(html, ".settings-panel .modal-info"))
         self.assertIn("settings-panel", settings)
         self.assertIn('id="privacySave"', settings.split('class="modal-actions"', 1)[1])
 
     def test_channel_switch_abort_is_not_treated_as_page_failure(self) -> None:
         html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
-        abort_fn = html.split("function isAbortError(", 1)[1].split(
-            "function cancelListRequests(", 1
-        )[0]
+        abort_fn = extract_index_decl(html, "isAbortError")
         self.assertIn("channel-switch", abort_fn)
         self.assertIn("controller.signal.aborted", html)
         self.assertIn("if (isAbortError(reason)) return;", html)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from vg.cache import attach_thumb_meta
 from vg.catalog import build_category_facets, video_category
-from vg.catalog_repository import CatalogScopeReader, catalog_repository
+from vg.catalog_repository import CatalogRepository, catalog_repository
 from vg.config import MIN_VIDEO_FILE_BYTES
 from vg.duplicates import find_duplicate_groups
 from vg.http_helpers import filter_videos_by_scope, resolve_local_path
@@ -13,7 +13,7 @@ from vg.http_helpers import filter_videos_by_scope, resolve_local_path
 def cleanup_categories_for_lib(
     lib: str = "",
     *,
-    reader: CatalogScopeReader = catalog_repository,
+    reader: CatalogRepository = catalog_repository,
 ) -> list[dict]:
     """Return selectable cleanup channels for one disk/all disks."""
     counts: dict[str, int] = {}
@@ -68,7 +68,7 @@ def build_cleanup_response(
     lib: str = "",
     category: str = "",
     folder: str = "",
-    reader: CatalogScopeReader = catalog_repository,
+    reader: CatalogRepository = catalog_repository,
 ) -> dict:
     """Build the complete cleanup response for duplicate or bad-file mode."""
     kind = (kind or "dup").strip().lower()

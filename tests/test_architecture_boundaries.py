@@ -22,13 +22,19 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
-    def test_scan_temporarily_reexports_catalog_entry_points(self) -> None:
-        from vg import catalog, scan
-
-        self.assertIs(scan.build_tree, catalog.build_tree)
-        self.assertIs(scan.rebuild_indexes, catalog.rebuild_indexes)
-        self.assertIs(scan._video_category, catalog.video_category)
-        self.assertIs(scan._video_search_text, catalog.video_search_text)
+    def test_catalog_writers_do_not_import_web(self) -> None:
+        code = (
+            "import sys; import vg.catalog, vg.disk_libs, vg.roots; "
+            "assert 'vg.web' not in sys.modules, "
+            "'catalog writers imported vg.web'"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
 
 if __name__ == "__main__":

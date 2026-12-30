@@ -187,3 +187,24 @@ def invalidate_query_caches() -> None:
 # Expensive /api/videos query results are keyed by catalog generation.  Keep
 # the cache beside STATE so catalog writers can invalidate it without importing
 # the web module (which would create an import cycle).
+_response_cache_invalidators: list = []
+
+
+def register_response_cache_invalidator(callback) -> None:
+    """Let the HTTP layer clear its response caches without being imported here."""
+    if callback not in _response_cache_invalidators:
+        _response_cache_invalidators.append(callback)
+
+
+def invalidate_response_caches(*, keep_tree: bool = False) -> None:
+    """Notify registered HTTP caches that the published catalog changed."""
+    for callback in list(_response_cache_invalidators):
+        try:
+            callback(keep_tree=keep_tree)
+        except Exception as exc:
+            try:
+                from vg.diagnostics import error
+
+                error("response_cache_invalidation_failed", exc, keep_tree=keep_tree)
+            except Exception:
+                pass

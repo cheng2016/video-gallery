@@ -11,7 +11,7 @@ from vg.disk_libs import stamp_lib_meta
 from vg.duplicates import mark_duplicates
 from vg.genres import ensure_video_genres
 from vg.series import attach_series
-from vg.state import STATE, invalidate_query_caches
+from vg.state import STATE, invalidate_query_caches, invalidate_response_caches
 from vg.taxonomy import ensure_video_taxonomy, taxonomy_facets_pair
 
 CATEGORY_PREFER_ORDER = (
@@ -269,12 +269,7 @@ def apply_catalog_to_state(videos: list[dict], indexes: CatalogIndexes) -> None:
     STATE["facets"] = facets
     STATE["lib_gen"] = int(STATE.get("lib_gen") or 0) + 1
     invalidate_query_caches()
-    try:
-        from vg.web import invalidate_response_caches
-
-        invalidate_response_caches()
-    except ImportError:
-        pass
+    invalidate_response_caches()
     try:
         from vg.diagnostics import catalog_plane_snapshot
 

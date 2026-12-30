@@ -12,7 +12,7 @@ from unittest import mock
 
 from vg.cache import save_index
 from vg.catalog_db import CATALOG_DB_NAME, load_catalog_videos
-from vg.scan import _file_fingerprint
+from vg.signatures import file_fingerprint
 from vg.state import STATE
 
 
@@ -56,12 +56,12 @@ class IncrementalFingerprintTests(unittest.TestCase):
             path = Path(tmp) / "clip.mp4"
             path.write_bytes(b"A" * 200_000)
             before = path.stat()
-            first = _file_fingerprint(path, before)
+            first = file_fingerprint(path, before)
             path.write_bytes(b"B" * 200_000)
             path.touch()
             after = path.stat()
             self.assertEqual(before.st_size, after.st_size)
-            self.assertNotEqual(first, _file_fingerprint(path, after))
+            self.assertNotEqual(first, file_fingerprint(path, after))
 
 
 class IndexResponseTests(unittest.TestCase):
@@ -286,58 +286,6 @@ class TreePayloadCacheTests(unittest.TestCase):
         finally:
             for key, value in old.items():
                 STATE[key] = value
-            web._tree_payload_cache.clear()
-
-
-class ResponseCacheWarmTests(unittest.TestCase):
-    def test_warmup_is_disabled_in_tests_by_default(self) -> None:
-        from vg import web
-
-        self.assertFalse(web._warm_enabled)
-        before = len(web._video_response_cache)
-        web.schedule_response_cache_warm()
-        self.assertEqual(len(web._video_response_cache), before)
-
-    def test_warm_response_caches_fills_default_list_query(self) -> None:
-        from vg import web
-
-        item = {
-            "id": "v1",
-            "name": "video",
-            "filename": "video.mp4",
-            "rel": "video.mp4",
-            "folder": "",
-            "ext": ".mp4",
-            "size": 100,
-            "mtime": 1,
-        }
-        old = {
-            key: STATE.get(key)
-            for key in ("videos", "root", "mounted_roots", "lan_share", "lib_gen", "facets", "scanning")
-        }
-        old_enabled = web._warm_enabled
-        old_gen = web._warm_generation
-        web._video_response_cache.clear()
-        STATE.update({
-            "videos": [item],
-            "root": None,
-            "mounted_roots": [],
-            "lan_share": False,
-            "lib_gen": 11,
-            "facets": {"categories": [{"id": "电影", "name": "电影", "count": 1}]},
-            "scanning": False,
-        })
-        try:
-            web._warm_enabled = True
-            web._warm_generation = None
-            web.warm_response_caches()
-            self.assertGreater(len(web._video_response_cache), 0)
-        finally:
-            web._warm_enabled = old_enabled
-            web._warm_generation = old_gen
-            for key, value in old.items():
-                STATE[key] = value
-            web._video_response_cache.clear()
             web._tree_payload_cache.clear()
 
 

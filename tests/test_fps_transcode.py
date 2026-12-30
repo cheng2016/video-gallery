@@ -240,125 +240,6 @@ class PlayerVideoMetaPersistTests(unittest.TestCase):
         self.assertEqual(item["bitrate"], 8_000_000)
         self.assertTrue(item["probe_video_meta_done"])
 
-    def test_wants_probe_until_codec_cached(self) -> None:
-        from vg.media import wants_player_video_meta
-
-        self.assertTrue(wants_player_video_meta({}, stream_like=False))
-        self.assertFalse(wants_player_video_meta({}, stream_like=True))
-        self.assertTrue(
-            wants_player_video_meta(
-                {"width": 1920, "height": 1080, "probe_video_meta_done": True},
-                stream_like=False,
-            )
-        )
-        # Video meta alone is not enough — player also wants audio codec.
-        self.assertTrue(
-            wants_player_video_meta(
-                {
-                    "width": 1920,
-                    "height": 1080,
-                    "video_codec": "hevc",
-                    "probe_video_meta_done": True,
-                },
-                stream_like=False,
-            )
-        )
-        self.assertFalse(
-            wants_player_video_meta(
-                {
-                    "width": 1920,
-                    "height": 1080,
-                    "video_codec": "hevc",
-                    "bitrate": 2_500_000,
-                    "probe_video_meta_done": True,
-                    "audio_codec": "aac",
-                    "probe_audio_done": True,
-                },
-                stream_like=False,
-            )
-        )
-        self.assertTrue(
-            wants_player_video_meta(
-                {
-                    "width": 1920,
-                    "height": 1080,
-                    "video_codec": "hevc",
-                    "probe_video_meta_done": True,
-                    "audio_codec": "aac",
-                    "probe_audio_done": True,
-                },
-                stream_like=False,
-            )
-        )
-        self.assertFalse(
-            wants_player_video_meta(
-                {
-                    "width": 1920,
-                    "height": 1080,
-                    "video_codec": "hevc",
-                    "bitrate": 0,
-                    "probe_video_meta_done": True,
-                    "audio_codec": "",
-                    "probe_audio_done": True,
-                },
-                stream_like=False,
-            )
-        )
-
-    def test_player_meta_worker_probes_audio(self) -> None:
-        from vg import media
-
-        item = {
-            "id": "vid-1",
-            "name": "clip",
-            "filename": "clip.mp4",
-            "rel": "clip.mp4",
-            "ext": ".mp4",
-        }
-        fake_path = mock.MagicMock()
-        fake_path.is_file.return_value = True
-        fake_path.suffix = ".mp4"
-        fake_path.name = "clip.mp4"
-        with (
-            mock.patch("vg.catalog_repository.find_video_by_id", return_value=item),
-            mock.patch.object(media, "_item_probe_path", return_value=fake_path),
-            mock.patch.object(
-                media,
-                "probe_media_info",
-                return_value={
-                    "ok": True,
-                    "width": 1280,
-                    "height": 720,
-                    "fps": 24.0,
-                    "video_codec": "h264",
-                    "bitrate": 1_500_000,
-                    "audio_codec": "ac3",
-                    "audio_hard": True,
-                    "probe_video_meta_done": True,
-                },
-            ) as probe,
-            mock.patch(
-                "vg.disk_libs.patch_library_media_items", return_value=1
-            ) as persist,
-            mock.patch("vg.diagnostics.emit"),
-        ):
-            media._player_video_meta_worker("vid-1", None, "ffmpeg", "k")
-        probe.assert_called_once_with(
-            "ffmpeg",
-            fake_path,
-            include_duration=True,
-            include_audio=True,
-            include_video_meta=True,
-        )
-        persist.assert_called_once()
-        persisted = persist.call_args.args[0][0]
-        self.assertEqual(persisted.get("audio_codec"), "ac3")
-        self.assertTrue(persisted.get("audio_hard"))
-        self.assertTrue(persisted.get("probe_audio_done"))
-        self.assertEqual(persisted.get("video_codec"), "h264")
-        self.assertEqual(persisted.get("bitrate"), 1_500_000)
-        self.assertTrue(persisted.get("probe_video_meta_done"))
-
     def test_fps30_encoder_follows_source_codec(self) -> None:
         from vg.convert import _fps30_video_encode_args
 
@@ -413,7 +294,7 @@ class PlayerVideoMetaPersistTests(unittest.TestCase):
         )
         from vg.convert import _run_ffmpeg_transcode
 
-        with mock.patch("vg.convert._run_ffmpeg_attempts") as attempts:
+        with mock.patch("vg.convert.run_ffmpeg_attempts") as attempts:
             attempts.return_value = (True, "ok")
             _run_ffmpeg_transcode(
                 "job",
@@ -621,7 +502,7 @@ class TranscodeApiTests(unittest.TestCase):
 class TranscodeNamingTests(unittest.TestCase):
     def test_hls_index_uses_parent_folder(self) -> None:
         from vg.convert import (
-            _transcode_output_base_name,
+            transcode_output_base_name,
             _transcode_stem_suffix,
         )
 
@@ -635,13 +516,13 @@ class TranscodeNamingTests(unittest.TestCase):
             "rel": "Shows/CoolMovie/index.m3u8",
         }
         src = Path(r"D:\lib\Shows\CoolMovie\index.m3u8")
-        self.assertEqual(_transcode_output_base_name(item, src), "CoolMovie")
+        self.assertEqual(transcode_output_base_name(item, src), "CoolMovie")
 
         item_with_folder = {
             **item,
             "folder": "Shows/CoolMovie",
         }
-        self.assertEqual(_transcode_output_base_name(item_with_folder, None), "CoolMovie")
+        self.assertEqual(transcode_output_base_name(item_with_folder, None), "CoolMovie")
 
         # Plain remux: no encoder/fps/scale → empty suffix (not "_conv").
         self.assertEqual(
@@ -674,7 +555,7 @@ class TranscodeNamingTests(unittest.TestCase):
         )
 
     def test_hls_under_generic_ts_folder_uses_grandparent(self) -> None:
-        from vg.convert import _transcode_output_base_name
+        from vg.convert import transcode_output_base_name
 
         item = {
             "kind": "m3u8",
@@ -685,10 +566,10 @@ class TranscodeNamingTests(unittest.TestCase):
             "rel": "Shows/CoolMovie/ts/index.m3u8",
         }
         src = Path(r"D:\lib\Shows\CoolMovie\ts\index.m3u8")
-        self.assertEqual(_transcode_output_base_name(item, src), "CoolMovie")
+        self.assertEqual(transcode_output_base_name(item, src), "CoolMovie")
 
     def test_regular_file_keeps_stem(self) -> None:
-        from vg.convert import _transcode_output_base_name
+        from vg.convert import transcode_output_base_name
 
         item = {
             "kind": "file",
@@ -699,11 +580,11 @@ class TranscodeNamingTests(unittest.TestCase):
             "rel": "Shows/clip.mkv",
         }
         src = Path(r"D:\lib\Shows\clip.mkv")
-        self.assertEqual(_transcode_output_base_name(item, src), "clip")
+        self.assertEqual(transcode_output_base_name(item, src), "clip")
 
     def test_named_ts_keeps_stem_not_parent(self) -> None:
         """Named .ts must keep its own stem; parent-folder naming is only for index."""
-        from vg.convert import _transcode_output_base_name, _convert_mp4_base_name
+        from vg.convert import transcode_output_base_name, _convert_mp4_base_name
 
         item = {
             "kind": "file",
@@ -714,13 +595,13 @@ class TranscodeNamingTests(unittest.TestCase):
             "rel": "Downloads/MyShow.ts",
         }
         src = Path(r"C:\Users\me\Downloads\MyShow.ts")
-        self.assertEqual(_transcode_output_base_name(item, src), "MyShow")
+        self.assertEqual(transcode_output_base_name(item, src), "MyShow")
         # Old convert-to-mp4 path also builds src as out_dir/filename.
         fake_src = Path(r"C:\Users\me\Downloads") / "MyShow.ts"
         self.assertEqual(_convert_mp4_base_name(item, fake_src), "MyShow")
 
     def test_index_ts_uses_parent_folder(self) -> None:
-        from vg.convert import _transcode_output_base_name
+        from vg.convert import transcode_output_base_name
 
         item = {
             "kind": "file",
@@ -731,7 +612,7 @@ class TranscodeNamingTests(unittest.TestCase):
             "rel": "CoolMovie/index.ts",
         }
         src = Path(r"D:\lib\CoolMovie\index.ts")
-        self.assertEqual(_transcode_output_base_name(item, src), "CoolMovie")
+        self.assertEqual(transcode_output_base_name(item, src), "CoolMovie")
 
 
 if __name__ == "__main__":

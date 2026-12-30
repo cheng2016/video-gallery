@@ -242,8 +242,8 @@ class ExcerptWorkerTests(unittest.TestCase):
                     mock.patch("vg.excerpt.resolve_item_rel", return_value=src), \
                     mock.patch("vg.excerpt.root_for_item", return_value=root), \
                     mock.patch("vg.excerpt.probe_duration", return_value=30.0), \
-                    mock.patch("vg.excerpt._run_ffmpeg_attempts", side_effect=fake_run), \
-                    mock.patch("vg.excerpt._register_converted_mp4") as register:
+                    mock.patch("vg.excerpt.run_ffmpeg_attempts", side_effect=fake_run), \
+                    mock.patch("vg.excerpt.register_converted_mp4") as register:
                 run_excerpt_job("gifjob000001", VID, str(root))
             register.assert_not_called()
             job = STATE["convert_jobs"]["gifjob000001"]
@@ -281,8 +281,8 @@ class ExcerptWorkerTests(unittest.TestCase):
                     mock.patch("vg.excerpt.resolve_item_rel", return_value=src), \
                     mock.patch("vg.excerpt.root_for_item", return_value=root), \
                     mock.patch("vg.excerpt.probe_duration", return_value=20.0), \
-                    mock.patch("vg.excerpt._run_ffmpeg_attempts", side_effect=fake_run), \
-                    mock.patch("vg.excerpt._register_converted_mp4", return_value={"id": "newvid"}) as register:
+                    mock.patch("vg.excerpt.run_ffmpeg_attempts", side_effect=fake_run), \
+                    mock.patch("vg.excerpt.register_converted_mp4", return_value={"id": "newvid"}) as register:
                 run_excerpt_job("clipjob00001", VID, str(root))
             self.assertEqual(register.call_args.kwargs.get("allow_small"), True)
             labels = [label for label, _cmd in captured["attempts"]]
@@ -299,7 +299,7 @@ class ExcerptWorkerTests(unittest.TestCase):
         self._job("streamjob0001", "gif", {"start": 0, "end": 2, "fps": 10, "width": 480})
         item = {"id": VID, "kind": "m3u8", "ext": ".m3u8", "rel": "index.m3u8", "name": "show"}
         with mock.patch("vg.excerpt.find_video_by_id", return_value=item), \
-                mock.patch("vg.excerpt._run_ffmpeg_attempts") as run:
+                mock.patch("vg.excerpt.run_ffmpeg_attempts") as run:
             run_excerpt_job("streamjob0001", VID, "")
         run.assert_not_called()
         job = STATE["convert_jobs"]["streamjob0001"]

@@ -15,7 +15,6 @@ from vg.catalog import build_category_facets, build_tree, rebuild_indexes, video
 from vg.config import MIN_VIDEO_FILE_BYTES
 from vg.disk_libs import (
     archive_current_library,
-    ensure_library,
     load_library_from_index,
     read_root_library,
     stamp_lib_meta,
@@ -710,7 +709,7 @@ def publish_unified_library(
 
     for root_s in roots:
         stage_started = time.perf_counter()
-        ensure_library(root_s)
+        load_library_from_index(root_s)
         ensure_ms += (time.perf_counter() - stage_started) * 1000.0
         cache = None
         try:
@@ -1052,14 +1051,7 @@ def publish_unified_library(
                 seen_libs.add(s)
         for lib_s in (seen_libs if refresh_tree else ()):
             try:
-                from vg.web import videos_for_scope  # type: ignore
-            except Exception:
-                videos_for_scope = None  # type: ignore
-            try:
-                scoped_vids = videos_for_scope(lib_s) if videos_for_scope else [
-                    x for x in merged
-                    if str(x.get("_lib_root") or x.get("root") or "") == lib_s
-                ]
+                scoped_vids = videos_for_scope(lib_s)
             except Exception:
                 scoped_vids = [
                     x for x in merged
@@ -1208,7 +1200,7 @@ def add_mount(path: str | Path, scan_if_needed: bool = True) -> tuple[bool, str]
     except ValueError as e:
         return False, str(e)
 
-    if ensure_library(root_s):
+    if load_library_from_index(root_s):
         publish_unified_library()
         return True, f"已加入片库: {root_label(root)}（共 {len(get_mounted_roots())} 个目录）"
     if not scan_if_needed:

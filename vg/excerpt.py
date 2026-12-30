@@ -9,14 +9,15 @@ from pathlib import Path
 
 from vg.catalog_repository import find_video_by_id
 from vg.convert import (
-    _convert_job_cancelled,
-    _convert_job_update,
-    _humanize_ffmpeg_err,
-    _path_under_root,
-    _register_converted_mp4,
-    _run_ffmpeg_attempts,
-    _transcode_output_base_name,
-    _unique_out_path,
+    convert_job_cancelled,
+    convert_job_update,
+    humanize_ffmpeg_err,
+    path_under_root,
+    register_convert_worker,
+    register_converted_mp4,
+    run_ffmpeg_attempts,
+    transcode_output_base_name,
+    unique_out_path,
 )
 from vg.disk_libs import resolve_item_rel, root_for_item
 from vg.media import probe_duration
@@ -186,7 +187,7 @@ def output_under_library(path: Path, roots: list[str] | tuple[str, ...]) -> bool
     if not path:
         return False
     for root in roots:
-        if root and _path_under_root(path, Path(root)):
+        if root and path_under_root(path, Path(root)):
             return True
     return False
 
@@ -226,25 +227,25 @@ def run_excerpt_job(job_id: str, vid: str, root: str | None = None) -> None:
         log(f"[片段] 开始 job={job_id} vid={vid} mode={mode} root={root or ''} spec={spec}")
         if mode not in ("gif", "clip") or not spec:
             log(f"[片段] 失败：参数无效 job={job_id} mode={mode or '-'}")
-            _convert_job_update(job_id, status="error", msg="片段参数无效", percent=0)
+            convert_job_update(job_id, status="error", msg="片段参数无效", percent=0)
             return
         item = find_video_by_id(vid, prefer_root=root)
         if not item:
             log(f"[片段] 失败：未找到视频 job={job_id} vid={vid}")
-            _convert_job_update(job_id, status="error", msg="未找到视频", percent=0)
+            convert_job_update(job_id, status="error", msg="未找到视频", percent=0)
             return
         ffmpeg = STATE.get("ffmpeg")
         if not ffmpeg:
             log(f"[片段] 失败：无 ffmpeg job={job_id}")
-            _convert_job_update(job_id, status="error", msg="未找到 ffmpeg", percent=0)
+            convert_job_update(job_id, status="error", msg="未找到 ffmpeg", percent=0)
             return
-        if _convert_job_cancelled(job_id):
+        if convert_job_cancelled(job_id):
             log(f"[片段] 已取消 job={job_id}（尚未开始）")
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
             return
         if _stream_item(item):
             log(f"[片段] 失败：流媒体 job={job_id} kind={item.get('kind') or '-'} ext={item.get('ext') or '-'}")
-            _convert_job_update(
+            convert_job_update(
                 job_id,
                 status="error",
                 msg="流媒体请先转成文件，再制作 GIF 或截取片段",
@@ -254,9 +255,9 @@ def run_excerpt_job(job_id: str, vid: str, root: str | None = None) -> None:
         src = resolve_item_rel(item, item.get("rel") or "")
         if not src or not src.is_file():
             log(f"[片段] 失败：源文件不存在 job={job_id} src={src}")
-            _convert_job_update(job_id, status="error", msg="源文件不存在", percent=0)
+            convert_job_update(job_id, status="error", msg="源文件不存在", percent=0)
             return
-        _convert_job_update(job_id, status="running", msg="正在确认时长…", percent=0)
+        convert_job_update(job_id, status="running", msg="正在确认时长…", percent=0)
         probed = probe_duration(ffmpeg, src)
         log(f"[片段] 探测时长 job={job_id} src={src.name} probed={probed if probed else '未知'}")
         spec, err = normalize_excerpt_request(
@@ -270,21 +271,21 @@ def run_excerpt_job(job_id: str, vid: str, root: str | None = None) -> None:
         )
         if not spec:
             log(f"[片段] 失败：起止时间 job={job_id} {err or '起止时间无效'}")
-            _convert_job_update(job_id, status="error", msg=err or "起止时间无效", percent=0)
+            convert_job_update(job_id, status="error", msg=err or "起止时间无效", percent=0)
             return
         item_root = root_for_item(item)
         out_dir = src.parent
-        if not _path_under_root(out_dir, item_root):
+        if not path_under_root(out_dir, item_root):
             log(f"[片段] 失败：输出目录越界 job={job_id} out_dir={out_dir}")
-            _convert_job_update(job_id, status="error", msg="输出目录不在扫描根下", percent=0)
+            convert_job_update(job_id, status="error", msg="输出目录不在扫描根下", percent=0)
             return
-        base = _transcode_output_base_name(item, src)
+        base = transcode_output_base_name(item, src)
         stem = excerpt_output_stem(base, mode, spec["start"], spec["end"])
         suffix = ".gif" if mode == "gif" else ".mp4"
-        out_path = _unique_out_path(out_dir, stem, suffix)
-        if not _path_under_root(out_path, item_root):
+        out_path = unique_out_path(out_dir, stem, suffix)
+        if not path_under_root(out_path, item_root):
             log(f"[片段] 失败：输出路径非法 job={job_id} out={out_path}")
-            _convert_job_update(job_id, status="error", msg="输出路径非法", percent=0)
+            convert_job_update(job_id, status="error", msg="输出路径非法", percent=0)
             return
         span = float(spec["span"])
         if mode == "gif":
@@ -322,14 +323,14 @@ def run_excerpt_job(job_id: str, vid: str, root: str | None = None) -> None:
             f"fps={spec.get('fps') or '-'} width={spec.get('width') or '-'} "
             f"out={out_path.name}"
         )
-        _convert_job_update(
+        convert_job_update(
             job_id,
             status="running",
             msg="开始处理片段…",
             percent=0,
             out_path=str(out_path),
         )
-        ok, msg = _run_ffmpeg_attempts(
+        ok, msg = run_ffmpeg_attempts(
             job_id,
             ffmpeg,
             attempts,
@@ -340,13 +341,13 @@ def run_excerpt_job(job_id: str, vid: str, root: str | None = None) -> None:
         )
         if ok:
             if mode == "clip":
-                added = _register_converted_mp4(out_path, item, allow_small=True)
+                added = register_converted_mp4(out_path, item, allow_small=True)
                 done = f"已截取并加入片库：{out_path.name}" if added else f"已保存：{out_path.name}"
                 added_id = (added or {}).get("id") or ""
             else:
                 done = f"已生成 GIF：{out_path.name}"
                 added_id = ""
-            _convert_job_update(
+            convert_job_update(
                 job_id,
                 status="done",
                 msg=done,
@@ -356,22 +357,26 @@ def run_excerpt_job(job_id: str, vid: str, root: str | None = None) -> None:
             )
             log(f"[片段] 完成 job={job_id} {vid} → {out_path} added={added_id or '-'}")
             return
-        if msg == "已取消" or _convert_job_cancelled(job_id):
+        if msg == "已取消" or convert_job_cancelled(job_id):
             if out_path is not None:
                 try:
                     out_path.unlink(missing_ok=True)
                 except OSError:
                     pass
             log(f"[片段] 已取消 job={job_id}")
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
             return
-        fail = _humanize_ffmpeg_err(msg, src_ext=src.suffix.lower())
-        _convert_job_update(job_id, status="error", msg=fail[:500] or "片段处理失败", percent=0)
+        fail = humanize_ffmpeg_err(msg, src_ext=src.suffix.lower())
+        convert_job_update(job_id, status="error", msg=fail[:500] or "片段处理失败", percent=0)
         log(f"[片段] 失败 job={job_id} msg={fail[:200]}")
     except Exception as exc:
-        if _convert_job_cancelled(job_id):
+        if convert_job_cancelled(job_id):
             log(f"[片段] 已取消 job={job_id}")
-            _convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
+            convert_job_update(job_id, status="cancelled", msg="已取消", percent=0)
         else:
-            _convert_job_update(job_id, status="error", msg=str(exc), percent=0)
+            convert_job_update(job_id, status="error", msg=str(exc), percent=0)
             log(f"[片段] 异常 job={job_id} vid={vid}: {exc}")
+
+
+register_convert_worker("gif", run_excerpt_job)
+register_convert_worker("clip", run_excerpt_job)

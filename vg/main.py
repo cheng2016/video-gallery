@@ -366,7 +366,7 @@ def main():
     print("正在后台加载/扫描，网页会先打开，列表随后刷新…")
     bootlog.step("start_scan", f"root={root} thumbs={not args.no_thumbs} force={args.rescan}")
     try:
-        from vg.disk_libs import discover_indexed_roots, ensure_library
+        from vg.disk_libs import discover_indexed_roots, load_library_from_index
         from vg.roots import publish_unified_library, set_mounted_roots
 
         saved = prefs.get("mounted_roots") or []
@@ -394,7 +394,7 @@ def main():
             set_mounted_roots(valid, primary=root_s)
             loaded_roots = {}
             for m in valid:
-                loaded_roots[m] = bool(ensure_library(m))
+                loaded_roots[m] = bool(load_library_from_index(m))
             startup_loaded_roots = sum(1 for loaded in loaded_roots.values() if loaded)
             startup_cache_missing_roots = [
                 m for m, loaded in loaded_roots.items() if not loaded

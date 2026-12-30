@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Empty catalog.sqlite must not be reopened on every ensure_library call."""
+"""Empty catalog.sqlite must not be reopened on every load_library_from_index call."""
 from __future__ import annotations
 
 import tempfile
@@ -10,7 +10,7 @@ from unittest.mock import patch
 from vg import cache, catalog_db, config, disk_libs
 from vg.cache import ensure_cache_dir
 from vg.catalog_db import save_catalog
-from vg.disk_libs import ensure_library, load_library_from_index, read_root_library
+from vg.disk_libs import load_library_from_index, read_root_library
 from vg.privacy import set_privacy
 from vg.state import STATE
 
@@ -60,8 +60,8 @@ class EmptyCatalogCooldownTests(unittest.TestCase):
     def test_empty_catalog_load_is_coooled_down(self) -> None:
         with patch("vg.catalog_db.load_catalog_videos", wraps=catalog_db.load_catalog_videos) as mocked:
             self.assertFalse(load_library_from_index(self.root))
-            self.assertFalse(ensure_library(self.root))
-            self.assertFalse(ensure_library(self.root))
+            self.assertFalse(load_library_from_index(self.root))
+            self.assertFalse(load_library_from_index(self.root))
             self.assertIsNone(read_root_library(self.root))
             # First miss opens SQLite once; cooldown skips the rest.
             self.assertEqual(mocked.call_count, 1)
@@ -80,7 +80,7 @@ class EmptyCatalogCooldownTests(unittest.TestCase):
                 ) as load:
                     self.assertTrue(disk_libs.memory_catalog_ready(self.root))
                     self.assertTrue(disk_libs.memory_catalog_ready(str(self.root).upper()))
-                    self.assertTrue(ensure_library(self.root))
+                    self.assertTrue(load_library_from_index(self.root))
                     self.assertTrue(load_library_from_index(self.root))
                     self.assertEqual(read_root_library(self.root), [])
                     archive.assert_not_called()
@@ -114,7 +114,7 @@ class EmptyCatalogCooldownTests(unittest.TestCase):
         with patch("vg.catalog_db.load_catalog_videos", wraps=catalog_db.load_catalog_videos) as mocked:
             self.assertTrue(load_library_from_index(self.root))
             self.assertEqual(mocked.call_count, 1)
-            self.assertTrue(ensure_library(self.root))
+            self.assertTrue(load_library_from_index(self.root))
             self.assertEqual(mocked.call_count, 1)
 
 

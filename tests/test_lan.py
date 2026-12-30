@@ -76,7 +76,7 @@ class RemoteLocalOpenTests(unittest.TestCase):
         }
         STATE["lan_share"] = True
         with patch("vg.web.find_video_by_id", return_value=item), \
-             patch("vg.web._local_path_for_item", return_value=Path("D:/demo.mp4")), \
+             patch("vg.web.resolve_local_path", return_value=Path("D:/demo.mp4")), \
              patch("vg.lan.is_local_client", return_value=False), \
              patch("os.startfile") as startfile:
             client = web.app.test_client()

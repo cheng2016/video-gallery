@@ -19,12 +19,7 @@ from vg.cache import (
     save_index,
     thumb_path,
 )
-from vg.catalog import (
-    build_tree,
-    rebuild_indexes,
-    video_category as _video_category,
-    video_search_text as _video_search_text,
-)
+from vg import catalog
 from vg.config import (
     BENCH_FIXTURE_DIR_NAME,
     PLAYLIST_EXTS,
@@ -75,13 +70,6 @@ from vg.media import (
     publish_item_thumbnails,
     start_metadata_enrichment,
 )
-from vg.signatures import file_fingerprint
-
-# 兼容旧调用方/测试曾从本模块导入私有指纹函数。
-# 扫盘本身把指纹采样推迟到最后的「疑似重复」阶段，避免遍历时全量读文件。
-_file_fingerprint = file_fingerprint
-
-
 def _same_root(a: str | Path | None, b: str | Path | None) -> bool:
     if not a or not b:
         return False
@@ -2172,11 +2160,11 @@ def _scan_videos(
                     if len(get_mounted_roots()) > 1:
                         STATE["tree"] = tree_for_scope(None)
                     else:
-                        STATE["tree"] = build_tree(root, found)
+                        STATE["tree"] = catalog.build_tree(root, found)
                 except Exception as _exc:
                     log(f"[扫描] tree_for_scope 失败，回退 build_tree: {_exc}")
                     try:
-                        STATE["tree"] = build_tree(root, found)
+                        STATE["tree"] = catalog.build_tree(root, found)
                     except Exception as _exc2:
                         log(f"[扫描] build_tree 也失败，目录树将为空: {_exc2}")
                         STATE["tree"] = {"name": root.name or str(root), "path": "", "count": 0, "children": [], "videos": []}
@@ -2874,10 +2862,10 @@ def _scan_videos(
             if len(get_mounted_roots()) > 1:
                 STATE["tree"] = tree_for_scope(None)
             else:
-                STATE["tree"] = build_tree(root, found)
+                STATE["tree"] = catalog.build_tree(root, found)
         except Exception as _exc:
             log(f"[扫描] tree_for_scope(最终) 失败，回退 build_tree: {_exc}")
-            STATE["tree"] = build_tree(root, found)
+            STATE["tree"] = catalog.build_tree(root, found)
         _tree_ms = (time.perf_counter() - _tree_t0) * 1000.0
     log(f"[计时] 后处理: sort={_sort_ms:.1f}ms, stamp_lib_meta={_stamp_ms:.1f}ms, "
         f"store_live={_store_final_ms:.1f}ms, build_tree={_tree_ms:.1f}ms")
@@ -2900,7 +2888,7 @@ def _scan_videos(
     else:
         _rebuild_t0 = time.perf_counter()
         try:
-            rebuild_indexes(found)
+            catalog.rebuild_indexes(found)
         except Exception as _exc:
             log(f"[扫描] rebuild_indexes 失败，STATE 可能不一致: {_exc}")
         _rebuild_ms = (time.perf_counter() - _rebuild_t0) * 1000.0
@@ -2983,7 +2971,7 @@ def _scan_videos(
         except Exception as e:
             log(f"[多根] 扫描收尾失败: {e}")
             if not multi:
-                rebuild_indexes(found)
+                catalog.rebuild_indexes(found)
 
     tracker.stage("finish")
     if do_thumbs and ffmpeg and found:
@@ -2999,11 +2987,11 @@ def _scan_videos(
         STATE["thumb_progress"] = "未找到 ffmpeg，已跳过预览图（安装后重启可生成）"
         log("[预览图] 未找到 ffmpeg，已跳过")
         if not multi:
-            STATE["tree"] = build_tree(root, found)
+            STATE["tree"] = catalog.build_tree(root, found)
     elif not quiet:
         STATE["thumb_progress"] = ""
         if not multi:
-            STATE["tree"] = build_tree(root, found)
+            STATE["tree"] = catalog.build_tree(root, found)
 
     try:
         from vg.cache import cleanup_thumb_files
@@ -3124,8 +3112,8 @@ def load_or_scan(root: Path, do_thumbs: bool, force: bool = False, background: b
                     reason="deferred_until_duplicate_final_stage",
                     full_hash_disabled=True,
                 )
-                STATE["tree"] = build_tree(root, videos)
-                rebuild_indexes(videos)
+                STATE["tree"] = catalog.build_tree(root, videos)
+                catalog.rebuild_indexes(videos)
                 STATE["scan_progress"] = f"已加载缓存，共 {len(videos)} 个视频"
                 log(f"[缓存] 已加载 {len(videos)} 个视频 ← {cache}")
                 save_prefs(last_root=str(root))
@@ -3161,18 +3149,5 @@ def load_or_scan(root: Path, do_thumbs: bool, force: bool = False, background: b
     return False
 
 
-def _fill_missing_thumbs(missing: list[dict]) -> None:
-    cache = STATE.get("cache_dir")
-    root = STATE.get("root")
-    fill_thumbs_for_videos(missing, burst=False, cache=cache, root=root)
-
-
 def _start_metadata_after_scan(root: Path) -> None:
     start_metadata_enrichment()
-
-
-def find_video_by_id(vid: str, prefer_root: str | None = None) -> dict | None:
-    """Compatibility wrapper; lookup ownership lives in catalog_repository."""
-    from vg.catalog_repository import find_video_by_id as repository_lookup
-
-    return repository_lookup(vid, prefer_root)

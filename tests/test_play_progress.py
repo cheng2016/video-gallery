@@ -9,16 +9,14 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from tests.index_html_js import extract_index_js, read_index_html
+
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def _extract(html: str, start: str, end: str) -> str:
-    return start + html.split(start, 1)[1].split(end, 1)[0]
 
 
 class PlayProgressTests(unittest.TestCase):
     def test_progress_helpers_exist_in_template(self) -> None:
-        html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
+        html = read_index_html()
         for needle in (
             "function playProgressThreshold(",
             "function playProgressNearEnd(",
@@ -33,17 +31,15 @@ class PlayProgressTests(unittest.TestCase):
         if not shutil.which("node"):
             self.skipTest("node unavailable")
 
-        html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
-        helpers = "\n".join(
-            [
-                _extract(html, "function loadPlayProgressMap(", "function playProgressThreshold("),
-                _extract(html, "function playProgressThreshold(", "function playProgressNearEnd("),
-                _extract(html, "function playProgressNearEnd(", "function getPlayProgress("),
-                _extract(html, "function getPlayProgress(", "function getPlayRow("),
-                _extract(html, "function getPlayRow(", "function savePlayProgress("),
-                _extract(html, "function savePlayProgress(", "function historyHints("),
-                _extract(html, "function historyEntries(", "async function renderContinueBar("),
-            ]
+        helpers = extract_index_js(
+            read_index_html(),
+            "loadPlayProgressMap",
+            "playProgressThreshold",
+            "playProgressNearEnd",
+            "getPlayProgress",
+            "getPlayRow",
+            "savePlayProgress",
+            "historyEntries",
         )
         script = textwrap.dedent(
             r"""

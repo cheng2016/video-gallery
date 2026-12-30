@@ -19,13 +19,13 @@ from vg.roots import get_mounted_roots, roots_summary, videos_for_scope
 from vg.state import STATE, catalog_writer_busy as is_catalog_writer_busy
 
 
-class VideoLookup(Protocol):
+class CatalogRepository(Protocol):
+    """Read interface for features that need catalog lookup, scope and mounts."""
+
     def find_video(self, vid: str, prefer_root: str | None = None) -> dict | None:
         """Find a video, optionally constrained to one owning root."""
         ...
 
-
-class CatalogScopeReader(Protocol):
     def videos_for_scope(self, lib: str | None = None) -> list[dict]:
         """Read all videos in one disk/all mounted disks."""
         ...
@@ -34,15 +34,9 @@ class CatalogScopeReader(Protocol):
         """Read mounted-root labels, counts and categories."""
         ...
 
-
-class MountedRootsReader(Protocol):
     def mounted_roots(self) -> list[str]:
         """Read normalized mounted roots."""
         ...
-
-
-class CatalogRepository(VideoLookup, CatalogScopeReader, MountedRootsReader, Protocol):
-    """Combined interface for features that need all catalog read capabilities."""
 
 
 @lru_cache(maxsize=512)
@@ -96,7 +90,7 @@ class RuntimeCatalogRepository:
         if prefer:
             # The current/unified runtime indexes already contain the owning
             # root.  Check them before touching per-disk persistence: the old
-            # order called ensure_library twice and, for the active root,
+            # order called load_library_from_index twice and, for the active root,
             # archived the entire catalog on every deferred /thumb request.
             prefer_key = _root_compare_key(prefer)
             for index_name in ("by_id", "by_thumb_id"):
@@ -117,7 +111,7 @@ class RuntimeCatalogRepository:
             # stacking 20–30s stalls on by-ids even after ensure was skipped.
             if catalog_writer_busy:
                 return None
-            # find_in_disk_libs performs the one required ensure_library call.
+            # find_in_disk_libs performs the one required load_library_from_index call.
             hit = find_in_disk_libs(vid, prefer_root=prefer)
             if hit is not None:
                 return hit
