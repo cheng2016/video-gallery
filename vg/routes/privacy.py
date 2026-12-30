@@ -57,7 +57,10 @@ def register(app) -> None:
             location is not None
             and after["cache_location"] != before["cache_location"]
         ):
-            tips.append("缓存位置已改，请点「重新扫描」让索引与预览图落到新位置。")
+            tips.append(
+                "缓存位置已改，请点「重新扫描」让索引与预览图落到新位置。"
+                "视频盘上原有的 .video_gallery_cache 会保留。"
+            )
             root = STATE.get("root")
             if root:
                 try:

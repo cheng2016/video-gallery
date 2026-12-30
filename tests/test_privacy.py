@@ -5,8 +5,10 @@ from pathlib import Path
 
 from vg import cache
 from vg import privacy
+from vg import web
 from vg.drives import load_prefs, save_prefs
 from vg.privacy import pack_thumb_bytes, unpack_thumb_bytes, set_privacy, privacy_snapshot
+from vg.state import STATE
 
 
 class PrivacyModeTests(unittest.TestCase):
@@ -74,6 +76,89 @@ class PrivacyModeTests(unittest.TestCase):
         set_privacy(cache_location_value="program")
         prog = privacy.resolve_cache_dir_for_root(root)
         self.assertTrue(str(prog).startswith(str(cache.VGDATA_DIR)))
+
+    def _write_disk_catalog(self, root: Path) -> Path:
+        disk_cache = root / ".video_gallery_cache"
+        disk_cache.mkdir(parents=True, exist_ok=True)
+        (disk_cache / "catalog.sqlite").write_bytes(b"sqlite-bytes")
+        (disk_cache / "thumb.vgt").write_bytes(b"thumb-bytes")
+        return disk_cache
+
+    def test_switching_to_program_keeps_disk_catalog_cache(self):
+        root = self.base / "videos"
+        root.mkdir()
+        set_privacy(cache_location_value="disk")
+        cache.ensure_cache_dir(root)
+        disk_cache = self._write_disk_catalog(root)
+
+        set_privacy(cache_location_value="program")
+        prog = cache.ensure_cache_dir(root)
+
+        self.assertTrue(disk_cache.is_dir())
+        self.assertEqual((disk_cache / "catalog.sqlite").read_bytes(), b"sqlite-bytes")
+        self.assertEqual((disk_cache / "thumb.vgt").read_bytes(), b"thumb-bytes")
+        self.assertTrue(str(prog).startswith(str(cache.VGDATA_DIR)))
+        self.assertNotEqual(prog, disk_cache)
+
+    def test_program_mode_still_removes_obsolete_disk_cache_names(self):
+        root = self.base / "videos"
+        root.mkdir()
+        obsolete = root / "video_gallery_cache"
+        older = root / ".vgdata"
+        obsolete.mkdir()
+        older.mkdir()
+        (obsolete / "index.json").write_text("{}", encoding="utf-8")
+        (older / "index.json").write_text("{}", encoding="utf-8")
+        disk_cache = self._write_disk_catalog(root)
+
+        set_privacy(cache_location_value="program")
+        cache.ensure_cache_dir(root)
+
+        self.assertFalse(obsolete.exists())
+        self.assertFalse(older.exists())
+        self.assertTrue(disk_cache.is_dir())
+        self.assertTrue((disk_cache / "catalog.sqlite").is_file())
+
+    def test_disk_mode_does_not_delete_obsolete_or_current_cache(self):
+        root = self.base / "videos"
+        root.mkdir()
+        obsolete = root / "video_gallery_cache"
+        obsolete.mkdir()
+        (obsolete / "index.json").write_text("{}", encoding="utf-8")
+        set_privacy(cache_location_value="disk")
+        disk_cache = cache.ensure_cache_dir(root)
+        self._write_disk_catalog(root)
+
+        cache.cleanup_legacy_disk_cache(root)
+
+        self.assertTrue(obsolete.is_dir())
+        self.assertTrue(disk_cache.is_dir())
+        self.assertTrue((disk_cache / "catalog.sqlite").is_file())
+
+    def test_privacy_api_switch_to_program_keeps_disk_cache(self):
+        root = self.base / "videos"
+        root.mkdir()
+        old_root = STATE.get("root")
+        old_cache = STATE.get("cache_dir")
+        STATE["root"] = str(root)
+        client = web.app.test_client()
+        try:
+            disk_resp = client.post("/api/privacy", json={"cache_location": "disk"})
+            self.assertEqual(disk_resp.status_code, 200)
+            self.assertTrue(disk_resp.get_json()["ok"])
+            disk_cache = self._write_disk_catalog(root)
+
+            prog_resp = client.post("/api/privacy", json={"cache_location": "program"})
+            self.assertEqual(prog_resp.status_code, 200)
+            payload = prog_resp.get_json()
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["cache_location"], "program")
+            self.assertIn(".video_gallery_cache", payload["msg"])
+            self.assertTrue(disk_cache.is_dir())
+            self.assertEqual((disk_cache / "catalog.sqlite").read_bytes(), b"sqlite-bytes")
+        finally:
+            STATE["root"] = old_root
+            STATE["cache_dir"] = old_cache
 
     def test_probe_settings_default_off_and_persist(self):
         initial = privacy_snapshot()

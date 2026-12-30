@@ -13,6 +13,7 @@ from pathlib import Path
 from vg.config import (
     KEY_FILE,
     LEGACY_DISK_CACHE_NAMES,
+    THUMB_DIR_NAME,
     THUMB_EXT,
     THUMB_JPEG_CACHE_MAX,
     THUMB_JPEG_CACHE_MAX_BYTES,
@@ -335,7 +336,11 @@ def ensure_cache_dir(root: Path) -> Path:
 
 
 def cleanup_legacy_disk_cache(root: Path) -> None:
-    """删除早期版本误写在视频盘根目录的缓存（仅「程序目录缓存」模式）。"""
+    """删除早期版本留下的旧缓存目录名（仅「程序目录缓存」模式）。
+
+    当前「缓存放视频盘」模式使用 ``THUMB_DIR_NAME``（``.video_gallery_cache``）。
+    切回程序目录缓存时保留该目录，避免片库和预览图被清掉。
+    """
     if not root:
         return
     from vg.privacy import cache_location
@@ -343,6 +348,8 @@ def cleanup_legacy_disk_cache(root: Path) -> None:
     if cache_location() == "disk":
         return
     for name in LEGACY_DISK_CACHE_NAMES:
+        if name == THUMB_DIR_NAME:
+            continue
         p = root / name
         try:
             if not p.is_dir():

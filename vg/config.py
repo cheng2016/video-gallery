@@ -108,8 +108,10 @@ GENRE_DEFS: list[tuple[str, tuple[str, ...]]] = [
 ]
 
 THUMB_DIR_NAME = ".video_gallery_cache"
+# Obsolete cache folder names from older builds. The current disk-mode cache
+# lives in THUMB_DIR_NAME and must stay when the user switches back to program
+# cache; deleting it would drop catalog.sqlite and preview files.
 LEGACY_DISK_CACHE_NAMES = (
-    ".video_gallery_cache",
     "video_gallery_cache",
     ".vgdata",
 )
