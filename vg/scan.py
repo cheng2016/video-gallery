@@ -41,6 +41,7 @@ from vg.disk_libs import (
 from vg.drives import save_prefs
 from vg.genres import ensure_video_genres
 from vg.segments import collapse_segment_sets
+from vg import scan_status
 from vg import state as runtime_state
 from vg.state import STATE, release_scan_lock, scan_lock_status, try_acquire_scan_lock
 from vg.taxonomy import ensure_video_taxonomy
@@ -406,6 +407,7 @@ def prune_missing_catalog_items(
     root: Path,
     *,
     log_tag: str = "扫描",
+    on_progress=None,
 ) -> list[dict]:
     """丢掉源文件已从磁盘删除的目录行，并记一条剔除日志。返回留下的列表，不改磁盘文件。"""
     if not videos:
@@ -413,7 +415,9 @@ def prune_missing_catalog_items(
     kept: list[dict] = []
     removed = 0
     samples: list[str] = []
-    for item in videos:
+    for index, item in enumerate(videos, 1):
+        if on_progress is not None:
+            on_progress(index)
         if _catalog_item_on_disk(item, root):
             kept.append(item)
             continue
@@ -567,6 +571,7 @@ def start_scan(
 
     def run():
         nonlocal want_bg_verify
+        tracker, owns_tracker = scan_status.begin(root)
         try:
             # 换盘前归档当前片库，局域网历史仍可播旧盘视频
             try:
@@ -668,6 +673,8 @@ def start_scan(
             error("scan_thread_failed", e, root=root, force_scan=force)
             STATE["scanning"] = False
         finally:
+            if owns_tracker:
+                scan_status.end(tracker)
             STATE["scanning"] = False
             try:
                 release_scan_lock()
@@ -1510,8 +1517,12 @@ def generate_thumbs_parallel(
     *,
     burst: bool = False,
     cache: Path | None = None,
+    listed_at: float | None = None,
 ) -> tuple[int, int]:
-    """通过共享队列生成预览图。返回 (成功数, 失败数)。"""
+    """通过共享队列生成预览图。返回 (成功数, 失败数)。
+
+    listed_at 是列缺图清单的时间；在那之后写出的图（页面请求刚生成的）不再重做。
+    """
     started = time.perf_counter()
     ffmpeg = STATE.get("ffmpeg")
     cache = cache or STATE.get("cache_dir")
@@ -1566,6 +1577,14 @@ def generate_thumbs_parallel(
             bad_reason = str(item.get("bad_reason") or "").casefold()
             if item.get("bad") and ("无视频流" in bad_reason or "no video" in bad_reason):
                 return False
+            # 只看写出时间：源视频变了的旧图还在原处，不能因为“图存在”就跳过。
+            if listed_at is not None:
+                try:
+                    ready = thumb_path(cache, item.get("_thumb_id") or item["id"]).stat()
+                    if ready.st_size > 24 and ready.st_mtime >= listed_at:
+                        return True
+                except OSError:
+                    pass
             return make_item_thumbnail(item, ffmpeg, cache, burst=burst)
         except Exception:
             return False
@@ -1739,6 +1758,7 @@ def _fill_thumbs_background(
         )
         return 0, 0
     stage_started = time.perf_counter()
+    listed_at = time.time()
     candidates = missing_thumb_items(videos, cache)
     missing_scan_ms = (time.perf_counter() - stage_started) * 1000.0
     stage_started = time.perf_counter()
@@ -1801,7 +1821,8 @@ def _fill_thumbs_background(
         stage_started = time.perf_counter()
         label = "新建" if burst else "补全"
         ok_n, fail_n = generate_thumbs_parallel(
-            missing, cached_n=cached_n, label=label, burst=burst, cache=cache
+            missing, cached_n=cached_n, label=label, burst=burst, cache=cache,
+            listed_at=listed_at,
         )
         generate_ms = (time.perf_counter() - stage_started) * 1000.0
         STATE["thumb_progress"] = (
@@ -1928,6 +1949,38 @@ def scan_videos(
     folder_counts: dict[str, int] | None = None,
     burst_thumbs: bool | None = None,
 ) -> None:
+    """扫描 root 并上报实时进度；quiet 扫描用不对外发布的跟踪器。"""
+    if quiet:
+        tracker, owned = scan_status.ScanTracker(str(root)), False
+    else:
+        tracker, owned = scan_status.begin(root)
+    try:
+        _scan_videos(
+            root,
+            tracker,
+            do_thumbs=do_thumbs,
+            incremental=incremental,
+            quiet=quiet,
+            only_folders=only_folders,
+            folder_counts=folder_counts,
+            burst_thumbs=burst_thumbs,
+        )
+    finally:
+        if owned:
+            scan_status.end(tracker)
+
+
+def _scan_videos(
+    root: Path,
+    tracker: scan_status.ScanTracker,
+    *,
+    do_thumbs: bool,
+    incremental: bool,
+    quiet: bool,
+    only_folders: set[str] | None,
+    folder_counts: dict[str, int] | None,
+    burst_thumbs: bool | None,
+) -> None:
     """遍历 root，增量或全量重建这一盘的目录，并写入缓存与 STATE。
 
     会改扫描进度和 scan_live；单盘时还会重建 videos 与索引。
@@ -1967,6 +2020,7 @@ def scan_videos(
         cache = ensure_cache_dir(root)
         STATE["cache_dir"] = cache
 
+    tracker.stage("prepare")
     t0 = time.perf_counter()
     # One root-checked snapshot supplies the shrink guard, scan reuse, TS/HLS
     # metadata and rows outside a targeted rescan. Never edit the snapshot.
@@ -2267,6 +2321,7 @@ def scan_videos(
         return item
 
     def note_found() -> None:
+        tracker.video()
         n = len(found)
         # 增量时界面已经有缓存片库。每 100 个文件就发布会反复改写 disk_libs，
         # 空扫也会被它拖死。这里只更新进度文字；走完再发布一次。
@@ -2292,6 +2347,7 @@ def scan_videos(
     scanned: list[dict] = []
     dir_snap = None
     usn_hit = False
+    tracker.stage("walk")
     if target_folders is not None:
         prior_index = previous_catalog_snapshot
         kept = [
@@ -2317,6 +2373,7 @@ def scan_videos(
             # 递归走已变化的文件夹，把嵌套视频重建回来——后代已经从 kept 里丢掉了。
             for walk_dir, dirnames, filenames in os.walk(dirpath, onerror=on_walk_error):
                 count_scan("directories_scanned")
+                tracker.directory(walk_dir)
                 kept_dirs: list[str] = []
                 for name in dirnames:
                     if should_skip_dir(name):
@@ -2388,6 +2445,7 @@ def scan_videos(
             for dirpath, dirnames, filenames in os.walk(start, onerror=on_walk_error):
                 count_scan("directories_scanned")
                 local_dirs += 1
+                tracker.directory(dirpath)
                 _note_top_level(dirpath)
                 kept: list[str] = []
                 for name in dirnames:
@@ -2487,6 +2545,7 @@ def scan_videos(
 
         def _scan_visit(dirpath: Path, filenames: list[str]) -> None:
             count_scan("directories_scanned")
+            tracker.directory(dirpath)
             _note_top_level(dirpath)
             for name in filenames:
                 ext = Path(name).suffix.lower()
@@ -2679,6 +2738,7 @@ def scan_videos(
     except Exception:
         pass
 
+    tracker.stage("verify", total=0 if usn_hit else len(found))
     if old_by_id:
         adopted = 0
         for item in found:
@@ -2699,8 +2759,11 @@ def scan_videos(
 
     # 兜底：丢掉文件已经消失的行（目录键对不上等情况）。
     if not usn_hit:
-        found = prune_missing_catalog_items(found, root, log_tag="扫描")
+        found = prune_missing_catalog_items(
+            found, root, log_tag="扫描", on_progress=tracker.advance
+        )
 
+    tracker.stage("organize")
     output_reused, output_changed = _final_scan_change_counts(
         found,
         old_by_id,
@@ -2853,6 +2916,7 @@ def scan_videos(
     else:
         saved_counts = walk_counts
         saved_n = sum(saved_counts.values())
+    tracker.stage("save")
     _save_t0 = time.perf_counter()
     if shrink_blocked:
         _save_ok = True
@@ -2891,6 +2955,7 @@ def scan_videos(
             if not multi:
                 rebuild_indexes(found)
 
+    tracker.stage("finish")
     if do_thumbs and ffmpeg and found:
         fill_thumbs_for_videos(
             found,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from flask import jsonify
 
+from vg import scan_status
 from vg import state as runtime_state
 from vg.diagnostics import full_logging_enabled
 from vg.state import STATE
@@ -30,6 +31,8 @@ def register(app) -> None:
             "export_msg": STATE.get("export_msg") or "",
             "export_path": STATE.get("export_path") or "",
             "export_ok": STATE.get("export_ok"),
+            "scan": scan_status.current(),
+            "probe": scan_status.probe_current(),
             "scan_progress": STATE.get("scan_progress") or "",
             "thumb_progress": STATE.get("thumb_progress") or "",
             "meta_progress": STATE.get("meta_progress") or "",

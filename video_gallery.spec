@@ -17,6 +17,7 @@ a = Analysis(
         'vg.main',
         'vg.web',
         'vg.scan',
+        'vg.scan_status',
         'vg.convert',
         'vg.media',
         'vg.cache',

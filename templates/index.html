@@ -739,6 +739,30 @@
       word-break: break-all;
       border-bottom: 1px solid transparent;
     }
+    .scan-panel {
+      margin: 8px 20px 0;
+      padding: 10px 14px;
+      flex-shrink: 0;
+      background: var(--bg3);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 0.8rem;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+    .scan-panel[hidden] { display: none; }
+    .scan-head { display: flex; justify-content: space-between; gap: 12px; color: var(--text); }
+    .scan-title, .scan-current {
+      min-width: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    .scan-time { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+    .scan-track { height: 6px; margin: 6px 0; overflow: hidden; background: var(--bg); border-radius: 3px; }
+    .scan-fill { height: 100%; width: 0; background: var(--accent); border-radius: 3px; transition: width 0.4s linear; }
+    .scan-panel.indeterminate .scan-fill { width: 30%; transition: none; animation: scan-slide 1.4s ease-in-out infinite; }
+    @keyframes scan-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
     .continue-bar {
       padding: 8px 20px 10px;
       display: flex;
@@ -1849,6 +1873,24 @@
             </div>
           </details>
         </div>
+      </div>
+      <div class="scan-panel" id="scanPanel" role="status" hidden>
+        <div class="scan-head">
+          <span class="scan-title" id="scanTitle"></span>
+          <span class="scan-time" id="scanTime"></span>
+        </div>
+        <div class="scan-track"><div class="scan-fill" id="scanFill"></div></div>
+        <div id="scanDetail"></div>
+        <div class="scan-current" id="scanCurrent"></div>
+      </div>
+      <div class="scan-panel" id="probePanel" role="status" hidden>
+        <div class="scan-head">
+          <span class="scan-title" id="probeTitle"></span>
+          <span class="scan-time" id="probeTime"></span>
+        </div>
+        <div class="scan-track"><div class="scan-fill" id="probeFill"></div></div>
+        <div id="probeDetail"></div>
+        <div class="scan-current" id="probeCurrent"></div>
       </div>
       <div class="status-bar" id="status"></div>
       <div id="continueBar" class="continue-bar" style="display:none"></div>
@@ -3528,6 +3570,128 @@
       return d ? d.path : val;
     }
 
+    // 扫描进度面板单独轮询：主轮询会等列表刷新，不能让进度跟着停住。
+    let scanWatchTimer = 0;
+    let scanWatching = false;
+    let scanHideTimer = 0;
+
+    function renderScanPanel(scan) {
+      const panel = $("scanPanel");
+      clearTimeout(scanHideTimer);
+      panel.hidden = false;
+      const num = (v) => Number(v || 0).toLocaleString("zh-CN");
+      const seconds = Math.floor(scan.elapsed || 0);
+      const determinate = scan.stage === "verify" && scan.total > 0;
+      $("scanTitle").textContent =
+        `正在扫描 ${scan.root} · 第 ${scan.step}/${scan.steps} 步：${scan.label}`;
+      $("scanTitle").title = $("scanTitle").textContent;
+      $("scanTime").textContent =
+        `已用时 ${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+      panel.classList.toggle("indeterminate", !determinate);
+      $("scanFill").style.width = determinate
+        ? `${Math.min(100, (scan.done / scan.total) * 100)}%`
+        : "";
+      const bits = [`已查 ${num(scan.dirs)} 个目录`, `发现 ${num(scan.found)} 个视频`];
+      if (determinate) bits.push(`已核对 ${num(scan.done)}/${num(scan.total)}`);
+      if (scan.quiet_for >= 5) bits.push(`当前步骤较慢，已等待 ${Math.floor(scan.quiet_for)} 秒`);
+      $("scanDetail").textContent = bits.join(" · ");
+      $("scanCurrent").textContent = scan.current || "";
+      $("scanCurrent").title = scan.current || "";
+    }
+
+    function finishScanPanel(message) {
+      const panel = $("scanPanel");
+      if (panel.hidden) return;
+      panel.classList.remove("indeterminate");
+      const failed = String(message || "").startsWith("扫描失败");
+      $("scanTitle").textContent = message || "扫描结束";
+      $("scanFill").style.width = failed ? "0" : "100%";
+      $("scanDetail").textContent = "";
+      $("scanCurrent").textContent = "";
+      clearTimeout(scanHideTimer);
+      scanHideTimer = setTimeout(() => { panel.hidden = true; }, failed ? 15000 : 5000);
+    }
+
+    let probeHideTimer = 0;
+    const formatElapsed = (value) => {
+      const seconds = Math.floor(value || 0);
+      return `已用时 ${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+    };
+
+    function renderProbePanel(probe) {
+      const panel = $("probePanel");
+      clearTimeout(probeHideTimer);
+      panel.hidden = false;
+      const num = (v) => Number(v || 0).toLocaleString("zh-CN");
+      const counted = !probe.waiting && probe.total > 0;
+      const label = probe.waiting
+        ? "等待扫描和预览图完成"
+        : (probe.stage === "probe" ? "读取时长和音轨" : "查找可复用的结果");
+      $("probeTitle").textContent = `后台视频探测 · ${label}`;
+      $("probeTime").textContent = formatElapsed(probe.elapsed);
+      panel.classList.toggle("indeterminate", !counted);
+      $("probeFill").style.width = counted
+        ? `${Math.min(100, (probe.done / probe.total) * 100)}%`
+        : "";
+      const bits = [];
+      if (probe.total > 0) bits.push(`${num(probe.done)}/${num(probe.total)}`);
+      if (probe.stage === "probe") bits.push(`可读 ${num(probe.ok)}`, `异常 ${num(probe.failed)}`);
+      if (!probe.waiting && probe.quiet_for >= 5) {
+        bits.push(`当前文件较慢，已等待 ${Math.floor(probe.quiet_for)} 秒`);
+      }
+      $("probeDetail").textContent = bits.join(" · ");
+      $("probeCurrent").textContent = probe.current || "";
+      $("probeCurrent").title = probe.current || "";
+    }
+
+    function finishProbePanel(message) {
+      const panel = $("probePanel");
+      if (panel.hidden) return;
+      panel.classList.remove("indeterminate");
+      const failed = String(message || "").startsWith("元数据探测失败");
+      $("probeTitle").textContent = message || "视频探测结束";
+      $("probeFill").style.width = failed ? "0" : "100%";
+      $("probeDetail").textContent = "";
+      $("probeCurrent").textContent = "";
+      clearTimeout(probeHideTimer);
+      probeHideTimer = setTimeout(() => { panel.hidden = true; }, failed ? 15000 : 5000);
+    }
+
+    function watchScan() {
+      if (scanWatching) return;
+      scanWatching = true;
+      let shown = false;
+      let probeShown = false;
+      const tick = async () => {
+        clearTimeout(scanWatchTimer);
+        try {
+          const d = await (await fetch("/api/status", { cache: "no-store" })).json();
+          if (d.scan) {
+            shown = true;
+            renderScanPanel(d.scan);
+          } else if (!d.scanning && shown) {
+            finishScanPanel(d.scan_progress);
+            shown = false;
+          }
+          if (d.probe) {
+            probeShown = true;
+            renderProbePanel(d.probe);
+          } else if (probeShown) {
+            finishProbePanel(d.meta_progress);
+            probeShown = false;
+          }
+          if (!d.scan && !d.scanning && !d.probe) {
+            scanWatching = false;
+            return;
+          }
+        } catch (_) {
+          if (shown) $("scanDetail").textContent = "暂时连不上服务，正在重试…";
+        }
+        scanWatchTimer = setTimeout(tick, 500);
+      };
+      tick();
+    }
+
     function startPoll() {
       if (state._poll) return;
       let wasBusy = true;
@@ -3570,6 +3734,7 @@
           const r = await fetch("/api/status");
           const d = await r.json();
           const scanningNow = !!d.scanning;
+          if (d.scan || d.probe) watchScan();
           const scanJustCleared = lastScanning && !scanningNow;
           lastScanning = scanningNow;
           state._lastScanning = scanningNow;
@@ -4867,6 +5032,7 @@
         };
         state._scanRefreshInFlight = false;
         if (data.msg) $("status").textContent = data.msg;
+        watchScan();
         await refresh({ soft: !!sameDrive, nav: true });
         startPoll();
       } catch (e) {

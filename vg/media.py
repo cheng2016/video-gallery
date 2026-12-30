@@ -15,6 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from vg import scan_status
 from vg.cache import (
     thumb_path,
 )
@@ -1079,7 +1080,9 @@ def _wait_metadata_slot() -> bool:
     while _state._scan_lock.locked() or STATE.get("scanning") or STATE.get("updating") or _state.thumb_bulk_running() or pending_thumbnail_jobs():
         if not probe_duration_enabled() and not probe_audio_enabled():
             return False
+        scan_status.probe_update(waiting=True)
         time.sleep(0.2)
+    scan_status.probe_update(waiting=False)
     return probe_duration_enabled() or probe_audio_enabled()
 
 
@@ -1284,6 +1287,7 @@ def adopt_metadata_from_catalog(
     leftover: list[dict] = []
     reused: list[dict] = []
     for index, item in enumerate(need, 1):
+        scan_status.probe_update(stage="reuse", done=index - 1, total=total)
         if not _wait_metadata_slot():
             break
         item = media_job_snapshot(item, _item_probe_path(item))
@@ -1343,6 +1347,7 @@ def enrich_metadata_parallel(items: list[dict], label: str = "元数据") -> tup
         scope=scope,
         label=label,
     )
+    scan_status.probe_update(stage="probe", done=0, total=total, current="")
     ok_n = fail_n = done = 0
     skipped_n = 0
     lock = threading.Lock()
@@ -1357,6 +1362,7 @@ def enrich_metadata_parallel(items: list[dict], label: str = "元数据") -> tup
         item = media_job_snapshot(item, path)
         if item is None:
             return None, False, name
+        scan_status.probe_update(current=str(path))
         # 播放列表：只对真实媒体分片探测；若落到 .m3u8 本身则只记 probe，不标坏
         if is_stream and path.suffix.lower() == ".m3u8":
             item["probe_ver"] = PROBE_META_VER
@@ -1404,6 +1410,7 @@ def enrich_metadata_parallel(items: list[dict], label: str = "元数据") -> tup
                     if len(dirty) >= flush_every or done == total:
                         flush_now = dirty
                         dirty = []
+                    scan_status.probe_update(done=done, ok=ok_n, failed=fail_n)
                     STATE["meta_progress"] = (
                         f"{label}探测{scope} {done}/{total}"
                         f"（可读 {ok_n}，异常 {fail_n}，跳过 {skipped_n}，{cpu}）…"
@@ -1445,6 +1452,9 @@ def start_metadata_enrichment() -> None:
 def _bg_enrich_metadata() -> None:
     started = time.perf_counter()
     try:
+        # 没有待探测的条目就不显示进度面板。
+        if any(_needs_metadata_probe(v) for v in list(STATE.get("videos") or [])):
+            scan_status.probe_begin()
         if not _wait_metadata_slot():
             return
         videos = list(STATE.get("videos") or [])
@@ -1535,6 +1545,7 @@ def _bg_enrich_metadata() -> None:
 
         log_error("metadata_enrichment_failed", e)
     finally:
+        scan_status.probe_end()
         with _meta_lock:
             rerun = _state._meta_pending
             _state._meta_pending = False
