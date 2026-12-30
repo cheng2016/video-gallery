@@ -1836,11 +1836,6 @@
           <div class="filter-label">格式</div>
           <div class="filter-tags" id="extTags"></div>
         </div>
-        <div class="filter-row" id="genreRow" style="display:none">
-          <div class="filter-label">主题类型</div>
-          <div class="filter-tags" id="genreTags"></div>
-        </div>
-        <!-- 主题/类型合并为一套去重标签；背景保留独立节点，有数据时才显示。 -->
         <div class="filter-row" id="themeRow" style="display:none">
           <div class="filter-label">主题</div>
           <div class="filter-tags" id="themeTags"></div>
@@ -2682,7 +2677,7 @@
         if (typeof p.folderAll === "boolean") state.folderAll = p.folderAll;
         else if (state.folder) state.folderAll = true;
         if (typeof p.ext === "string") state.ext = p.ext;
-        if (typeof p.genre === "string") state.genre = p.genre;
+        // 页面已没有类型筛选，旧偏好里的 genre 不再恢复，避免看不见的过滤。
         if (typeof p.theme === "string") state.theme = p.theme;
         if (typeof p.background === "string") state.background = p.background;
         if (typeof p.query === "string") state.query = p.query;
@@ -3377,6 +3372,7 @@
       params.set("gen", String(state._libGen || 0));
       params.set("offset", String(requestedOffset));
       params.set("limit", String(requestedLimit));
+      const picked = { ext: state.ext, theme: state.theme, background: state.background };
       const browserCacheMode = (state._lastScanning || state._updating) ? "no-store" : "default";
       clientLog("page_load_requested", {
         request_reason: requestReason || "unspecified",
@@ -3405,6 +3401,7 @@
           throw new Error(err.msg || ("列表接口失败 HTTP " + r.status));
         }
         const data = await r.json();
+        data._picked = picked;
         responseRequestId = r.headers.get("X-VG-Request-ID") || "";
         clientLog("page_load_completed", {
           elapsed_ms: Number(clientElapsedMs(started).toFixed(1)),
@@ -3440,10 +3437,6 @@
         throw e;
       } finally {
         activeListControllers.delete(controller);
-        // 首屏请求（offset 空或 0）只要结束（成功/失败/取消）就清掉
-        // 「等待 facets」标记：避免请求异常后 tree_nav 永远被压制不渲染。
-        const wasFirstPage = offset == null || Number(offset) === 0;
-        if (wasFirstPage) state._firstPageVideoPending = false;
       }
     }
 
@@ -5227,7 +5220,6 @@
       updateAsideTitles();
       renderChannels(treeData.categories || [], catalogTotal(treeData.count || 0));
       renderSortTags();
-      renderExtTags(treeData.types || [], "tree_nav");
       if ($("tree")) $("tree").innerHTML = treeData.tree ? renderTree(treeData.tree) : "";
       state.paintedTreeLib = treeData.lib || "";
       clientLog("nav_chrome_rendered", filterStateFields({
@@ -5587,289 +5579,101 @@
       if (summary) summary.textContent = `${currentSort.label} · ${currentView.label}`;
     }
 
+    // 格式行只用 /api/videos 的当前范围统计；目录树里的是全库统计，不能画到这里。
     function renderExtTags(types, source) {
       const started = clientNow();
       state.types = types || [];
-      // Source 优先级：video_facets* 系列比 tree_nav 系列高，因为前者是
-      // 「当前查询路径精确统计」，后者是「侧栏全库/全目录粗粒度统计」。
-      // 页面加载时 tree_nav 先返回，video_facets 稍后回来；如果低优先级
-      // 被允许覆盖高优先级，用户会看到标签先显示 8 个格式再突然变 3 个，
-      // 也就是反复反馈的"滑动列表 标签还是会跳变"。高优先级一旦写入，
-      // 只有用户主动改 filter（调用 resetExtTagsSourcePriority）时才允许
-      // 低优先级重新占位。
-      const EXT_SOURCE_PRIORITY = {
-        video_facets_mount_reset: 5,
-        video_facets_reset: 4,
-        video_facets_retry: 3,
-        video_facets: 2,
-        tree_nav: 1,
-        unknown: 0,
-      };
-      const newPri = Number(EXT_SOURCE_PRIORITY[source || "unknown"]) || 0;
-      const lastPri = Number(EXT_SOURCE_PRIORITY[state._extTagsLastSource || "unknown"]) || 0;
+      const box = $("extTags");
       let html = `<button type="button" class="tag ${!state.ext ? "active" : ""}" data-ext="">全部</button>`;
       for (const t of state.types) {
         html += `<button type="button" class="tag ${state.ext === t.ext ? "active" : ""}" data-ext="${escapeAttr(t.ext)}">${escapeHtml(t.label)}<span class="tag-n">${t.count}</span></button>`;
       }
-      const key = `ext-tags|ext=${String(state.ext || "")}|types=${_fpTypesShort(state.types)}`;
-      const identicalHtml = state._lastExtKey === key && state._lastExtHtml === html;
-      // 当首屏 /api/videos 请求已挂起（fetchVideos(0) 发出尚未返回），直接
-      // 跳过 tree_nav 的渲染，避免用户先看到"全库 8 种统计"再被当前查询
-      // 的精确统计覆盖（8→3 的视觉跳变）。video_facets 返回后立即写入。
-      const awaitingFirstPage = state._firstPageVideoPending === true;
-      if ((source === "tree_nav") && awaitingFirstPage && !identicalHtml) {
-        clientLog("format_tags_rendered", filterStateFields({
-          elapsed_ms: Number(clientElapsedMs(started).toFixed(1)),
-          source: source || "unknown",
-          type_count: state.types.length,
-          types: state.types.map((item) => `${item.ext || item.id || ""}:${item.count || 0}`).join(",").slice(0, 500),
-          selected_ext: state.ext || "",
-          suppress_reason: "awaiting_first_page_facets",
-          new_priority: newPri,
-          last_priority: lastPri,
-          key_prefix: _fpPrefix(key, 24),
-        }));
-        return;
-      }
-      // video_facets* 系列如果返回 types=[]，通常是「非首屏响应节省带宽不传 facets」
-      // 的假空信号（后端 offset>0 时 facets_ms=0）。此时不能把已有的精确 ext 标签
-      // 栏清空，否则用户会看到「4 个格式→瞬间变 1 个全部」的视觉跳变。
-      const lastKeyHasTypes = !!state._lastExtKey && String(state._lastExtKey).includes("|types=");
-      const lastTypesStr = lastKeyHasTypes
-        ? (String(state._lastExtKey).split("|types=").slice(1).join("|types=") || "")
-        : "";
-      const lastEffectiveTypeCount = lastKeyHasTypes
-        ? Math.max(0, (lastTypesStr.match(/[^,]+/g) || []).filter((s) => s && s.includes(":")).length)
-        : 0;
-      const src = String(source || "unknown");
-      if (src.startsWith("video_facets") && state.types.length === 0 && lastEffectiveTypeCount > 0 && !state._firstPageVideoPending) {
-        return;
-      }
-      if (newPri < lastPri && !identicalHtml) {
-        // 低优先级不覆盖高优先级已画好的标签栏；但如果内容完全相同就不
-        // 单独记录"被压制"，只走 html_identical 的统一分支。
-        clientLog("format_tags_rendered", filterStateFields({
-          elapsed_ms: Number(clientElapsedMs(started).toFixed(1)),
-          source: source || "unknown",
-          type_count: state.types.length,
-          types: state.types.map((item) => `${item.ext || item.id || ""}:${item.count || 0}`).join(",").slice(0, 500),
-          selected_ext: state.ext || "",
-          suppress_reason: "lower_priority",
-          last_source: state._extTagsLastSource || "",
-          new_priority: newPri,
-          last_priority: lastPri,
-          key_prefix: _fpPrefix(key, 24),
-        }));
-        return;
-      }
-      if (identicalHtml) {
-        clientLog("format_tags_rendered", filterStateFields({
-          elapsed_ms: Number(clientElapsedMs(started).toFixed(1)),
-          source: source || "unknown",
-          type_count: state.types.length,
-          types: state.types.map((item) => `${item.ext || item.id || ""}:${item.count || 0}`).join(",").slice(0, 500),
-          selected_ext: state.ext || "",
-          skip_reason: "html_identical",
-          new_priority: newPri,
-          last_priority: lastPri,
-          key_prefix: _fpPrefix(key, 24),
-        }));
-        return;
-      }
-      $("extTags").innerHTML = html;
-      state._lastExtKey = key;
-      state._lastExtHtml = html;
-      state._extTagsLastSource = (newPri > lastPri || identicalHtml) ? (source || "unknown") : (state._extTagsLastSource || "unknown");
+      box.closest(".filter-row").style.display = state.types.length ? "" : "none";
+      box.innerHTML = html;
       clientLog("format_tags_rendered", filterStateFields({
         elapsed_ms: Number(clientElapsedMs(started).toFixed(1)),
         source: source || "unknown",
         type_count: state.types.length,
         types: state.types.map((item) => `${item.ext || item.id || ""}:${item.count || 0}`).join(",").slice(0, 500),
         selected_ext: state.ext || "",
-        rebuild: true,
-        new_priority: newPri,
-        last_priority: lastPri,
-        key_prefix: _fpPrefix(key, 24),
       }));
     }
 
-    function resetExtTagsSourcePriority(reason) {
-      // 用户主动切换筛选条件（category / folder path / root / sort / view
-      // / ext / genre / theme）或准备重新请求 /api/videos 时调用：清空
-      // 高优先级占位，允许新的 tree_nav 先显示默认标签。
-      state._extTagsLastSource = null;
-      state._lastExtKey = null;
-      state._lastExtHtml = null;
-      // 同时标记「首屏请求挂起」：之后的 tree_nav 渲染被跳过，等 video_facets
-      // 返回后直接写入精确值，彻底压制"先 8 标签再 3 标签"的跳变。
-      state._firstPageVideoPending = true;
-      if (reason) clientLog("ext_tags_priority_reset", { reason: String(reason).slice(0, 80) }, "INFO");
-    }
-
-    function renderMergedTaxonomyTags() {
-      const started = clientNow();
-      const genres = state.genres || [];
-      const themes = state.themes || [];
-      const row = $("genreRow");
-      const box = $("genreTags");
-      if (!row || !box) return;
-      const beforeTagCount = box.querySelectorAll(".tag").length;
-      const beforeRowVisible = row.style.display !== "none";
-      if (state.genre && !genres.some((item) => item.name === state.genre)) state.genre = "";
-      if (state.theme && !themes.some((item) => item.name === state.theme)) state.theme = "";
-      if (!genres.length && !themes.length) {
-        // 非首屏 /api/videos（offset>0）不传 taxonomy facets 时 genres=[],themes=[] 是假空。
-        // 如果之前已经有非空 DOM，不能清空（否则用户会看到「类型+主题标签突然消失」）。
-        // 只有初始无 DOM（beforeTagCount===0）或首屏挂起等待 true 时，才允许真隐藏。
-        const initialEmpty = beforeTagCount === 0 && !beforeRowVisible;
-        const awaitingFirstPage = state._firstPageVideoPending === true;
-        if (initialEmpty || awaitingFirstPage) {
-          row.style.display = "none";
-          box.innerHTML = "";
-          clientLog("taxonomy_tags_rendered", filterStateFields({
-            elapsed_ms: Number(clientElapsedMs(started).toFixed(1)),
-            genre_count: 0,
-            theme_count: 0,
-            tag_count: 0,
-            tag_count_before: beforeTagCount,
-            visible: false,
-            cleared_reason: initialEmpty ? "initial_empty" : "awaiting_first_page",
-          }), "INFO");
-          return;
-        }
-        return;
-      }
-      row.style.display = "flex";
-      // 主题与类型合并为一套标签，不再把两套标签只是横向塞进同一行。
-      // 同名项只显示一次；标签仍按容器宽度自然换行。
-      const merged = new Map();
-      const addItems = (items, source) => {
-        for (const item of items) {
-          const name = String(item && (item.name || item.id) || "").trim();
-          if (!name) continue;
-          let current = merged.get(name);
-          if (!current) {
-            current = { name, genreCount: 0, themeCount: 0, hasGenre: false, hasTheme: false };
-            merged.set(name, current);
-          }
-          const count = Number(item.count) || 0;
-          if (source === "genre") {
-            current.hasGenre = true;
-            current.genreCount = count;
-          } else {
-            current.hasTheme = true;
-            current.themeCount = count;
-          }
-        }
-      };
-      addItems(genres, "genre");
-      addItems(themes, "theme");
-      const items = Array.from(merged.values()).sort((a, b) => {
-        const aCount = Math.max(a.genreCount, a.themeCount);
-        const bCount = Math.max(b.genreCount, b.themeCount);
-        return bCount - aCount || a.name.localeCompare(b.name, "zh-CN");
-      });
-      const mismatches = items.filter((item) =>
-        item.hasGenre && item.hasTheme && item.genreCount !== item.themeCount
-      );
-      let html = `<button type="button" class="tag ${!state.genre && !state.theme ? "active" : ""}" data-taxonomy-reset="1">全部</button>`;
-      for (const item of items) {
-        const source = item.hasGenre && item.hasTheme
-          ? (state.theme === item.name && state.genre !== item.name ? "theme" : "genre")
-          : (item.hasGenre ? "genre" : "theme");
-        const active = state.genre === item.name || state.theme === item.name;
-        const count = Math.max(item.genreCount, item.themeCount);
-        const sourceLabel = item.hasGenre && item.hasTheme ? "类型+主题" : (item.hasGenre ? "类型" : "主题");
-        html += `<button type="button" class="tag ${active ? "active" : ""}" data-taxonomy-name="${escapeAttr(item.name)}" data-taxonomy-source="${source}" data-taxonomy-has-genre="${item.hasGenre ? "1" : "0"}" data-taxonomy-has-theme="${item.hasTheme ? "1" : "0"}" title="${sourceLabel}：${escapeAttr(item.name)}">${escapeHtml(item.name)}<span class="tag-n">${count}</span></button>`;
-      }
-      box.innerHTML = html;
-      clientLog("taxonomy_tags_rendered", filterStateFields({
-        elapsed_ms: Number(clientElapsedMs(started).toFixed(1)),
-        genre_count: genres.length,
-        theme_count: themes.length,
-        merged_count: items.length,
-        duplicate_count: genres.length + themes.length - items.length,
-        count_mismatch_count: mismatches.length,
-        count_mismatches: mismatches.map((item) => `${item.name}:${item.genreCount}/${item.themeCount}`).join(",").slice(0, 500),
-        tag_count: box.querySelectorAll(".tag").length,
-        selected_genre: state.genre || "",
-        selected_theme: state.theme || "",
-        visible: true,
-      }), mismatches.length ? "WARN" : "INFO");
-    }
-
+    // 类型只用于搜索和静态站，页面上按主题、背景两行筛选。
     function renderGenreTags(genres) {
       state.genres = genres || [];
-      renderMergedTaxonomyTags();
     }
 
     function renderTaxonomyTags(values, kind) {
       const started = clientNow();
       const isBackground = kind === "background";
-      const stateList = isBackground ? "backgrounds" : "themes";
       const stateValue = isBackground ? "background" : "theme";
       const row = $(isBackground ? "backgroundRow" : "themeRow");
       const box = $(isBackground ? "backgroundTags" : "themeTags");
       if (!row || !box) return;
-      const beforeTagCount = box.querySelectorAll(".tag").length;
-      const beforeRowVisible = row.style.display !== "none";
-      const selectedBefore = state[stateValue] || "";
-      const nextValues = values || [];
-      const awaitingFirstPage = state._firstPageVideoPending === true;
-      if (!nextValues.length) {
-        state[stateList] = [];
-        // 初始空 or 首屏等待 → 正常隐藏
-        const initialEmpty = beforeTagCount === 0 && !beforeRowVisible;
-        if (initialEmpty || awaitingFirstPage) {
-          row.style.display = "none";
-          box.innerHTML = "";
-          if (state[stateValue]) state[stateValue] = "";
-          clientLog("background_tags_rendered", filterStateFields({
-            elapsed_ms: Number(clientElapsedMs(started).toFixed(1)),
-            tag_kind: isBackground ? "background" : "theme",
-            visible: false,
-            tag_count: 0,
-            tag_count_before: beforeTagCount,
-            selected_before: selectedBefore,
-            selected_after: "",
-            cleared_reason: initialEmpty ? "initial_empty" : "awaiting_first_page",
-          }));
-          return;
+      const items = values || [];
+      state[isBackground ? "backgrounds" : "themes"] = items;
+      let html = "";
+      if (items.length) {
+        html = `<button type="button" class="tag ${!state[stateValue] ? "active" : ""}" data-${stateValue}="">全部</button>`;
+        for (const item of items) {
+          html += `<button type="button" class="tag ${state[stateValue] === item.name ? "active" : ""}" data-${stateValue}="${escapeAttr(item.name)}">${escapeHtml(item.name)}<span class="tag-n">${item.count}</span></button>`;
         }
-        return;
       }
-      state[stateList] = nextValues;
-      if (state[stateValue] && !state[stateList].some((item) => item.name === state[stateValue])) {
-        state[stateValue] = "";
-      }
-      row.style.display = "flex";
-      const attr = isBackground ? "background" : "theme";
-      let html = `<button type="button" class="tag ${!state[stateValue] ? "active" : ""}" data-${attr}="">全部</button>`;
-      for (const item of state[stateList]) {
-        html += `<button type="button" class="tag ${state[stateValue] === item.name ? "active" : ""}" data-${attr}="${escapeAttr(item.name)}">${escapeHtml(item.name)}<span class="tag-n">${item.count}</span></button>`;
-      }
+      row.style.display = items.length ? "flex" : "none";
       box.innerHTML = html;
-      const afterTagCount = box.querySelectorAll(".tag").length;
       clientLog("background_tags_rendered", filterStateFields({
         elapsed_ms: Number(clientElapsedMs(started).toFixed(1)),
-        tag_kind: isBackground ? "background" : "theme",
-        visible: true,
-        tag_count_before: beforeTagCount,
-        tag_count: afterTagCount,
-        tag_count_delta: afterTagCount - beforeTagCount,
-        selected_before: selectedBefore,
-        selected_after: state[stateValue] || "",
-        selected_background: state.background || "",
+        tag_kind: stateValue,
+        visible: !!items.length,
+        tag_count: items.length,
       }));
     }
 
     function renderThemeTags(values) {
-      state.themes = values || [];
-      renderMergedTaxonomyTags();
+      renderTaxonomyTags(values, "theme");
     }
 
     function renderBackgroundTags(values) {
       renderTaxonomyTags(values, "background");
+    }
+
+    // 按一次 /api/videos 的统计重画格式/主题/背景。返回 true 表示有已选值
+    // 在当前范围内不存在、已清掉，调用方要重新请求列表。
+    function applyFacets(data, source) {
+      // offset>0 的翻页响应不带统计，空数组不代表没有标签。
+      if (!data || data.facets_included === false) return false;
+      // 扫描中或片库还没载入时统计不完整，保留已选值（显示为 0），不清记忆。
+      const incomplete = !!(state._lastScanning || state._updating)
+        || !(state.navCache && state.navCache.count > 0);
+      const lists = {};
+      let cleared = false;
+      for (const [key, listName, field] of [
+        ["ext", "types", "ext"],
+        ["theme", "themes", "name"],
+        ["background", "backgrounds", "name"],
+      ]) {
+        let rows = data[listName] || [];
+        const value = state[key];
+        // 请求发出后用户又改了选择时，这份响应不能用来清掉新选择。
+        const current = !data._picked || data._picked[key] === value;
+        if (value && current && !rows.some((row) => row[field] === value)) {
+          if (incomplete) {
+            const label = value.replace(/^\./, "");
+            rows = rows.concat({ [field]: value, label: key === "ext" ? label : value, count: 0 });
+          } else {
+            state[key] = "";
+            cleared = true;
+          }
+        }
+        lists[listName] = rows;
+      }
+      renderGenreTags(data.genres || []);
+      renderThemeTags(lists.themes);
+      renderBackgroundTags(lists.backgrounds);
+      renderExtTags(lists.types, source);
+      if (cleared) saveUiPrefs();
+      return cleared;
     }
 
     function renderSubTags(levels) {
@@ -7144,7 +6948,8 @@
           : [];
         queuedCallIds.push(callOperationId);
         mergedOpts._queued_call_ids = queuedCallIds.slice(-12);
-        if (!mergedOpts.soft || options.soft === false) mergedOpts.soft = options.soft === false ? false : (mergedOpts.soft ?? options.soft);
+        if (!options.soft) mergedOpts.soft = false;
+        else if (mergedOpts.soft !== false) mergedOpts.soft = true;
         if (mergedOpts.nav || options.nav === true) mergedOpts.nav = true;
         else if (mergedOpts.nav === false || options.nav === false) mergedOpts.nav = false;
         mergedOpts.merged_source = (mergedOpts.merged_source ? mergedOpts.merged_source + "+" : "")
@@ -7356,7 +7161,6 @@
         loadingMore = false;
         cancelListRequests();
         resetThumbQueue();
-        resetExtTagsSourcePriority("refresh_reset_offset");
         state._rebasedSortedTotal = 0;
       } else if (!silentSoft) {
         // Soft but empty grid — first paint path.
@@ -7364,7 +7168,6 @@
         loadingMore = false;
         cancelListRequests();
         resetThumbQueue();
-        resetExtTagsSourcePriority("soft_refresh_reset_offset");
       } else {
         // Silent soft: cancel in-flight list fetches only; keep thumbs/offset.
         cancelListRequests();
@@ -7526,9 +7329,6 @@
         }), "WARN", refreshOperationId);
         return;
       }
-      const genreBefore = state.genre;
-      const themeBefore = state.theme;
-      const backgroundBefore = state.background;
       const facetRenderStarted = clientNow();
       refreshStage("facet_render_start", {
         rows: Array.isArray(data.videos) ? data.videos.length : 0,
@@ -7537,24 +7337,19 @@
         backgrounds: Array.isArray(data.backgrounds) ? data.backgrounds.length : 0,
         types: Array.isArray(data.types) ? data.types.length : 0,
       });
-      renderGenreTags(data.genres || []);
-      renderThemeTags(data.themes || []);
-      renderBackgroundTags(data.backgrounds || []);
-      if (Array.isArray(data.types)) renderExtTags(data.types, "video_facets");
+      const facetsCleared = applyFacets(data, "video_facets");
       refreshStage("facet_render_done", {
         stage_elapsed_ms: Number(clientElapsedMs(facetRenderStarted).toFixed(1)),
       });
-      if (
-        (genreBefore && !state.genre) ||
-        (themeBefore && !state.theme) ||
-        (backgroundBefore && !state.background)
-      ) {
+      if (facetsCleared) {
+        // 静默刷新保留着旧卡片，清掉过滤后要整页重来。
+        if (silentSoft) {
+          refresh({ nav: false });
+          return;
+        }
         data = await fetchVideos(0, "refresh_taxonomy_retry");
         if (!data || token !== refreshToken) return;
-        renderGenreTags(data.genres || []);
-        renderThemeTags(data.themes || []);
-        renderBackgroundTags(data.backgrounds || []);
-        if (Array.isArray(data.types)) renderExtTags(data.types, "video_facets_retry");
+        applyFacets(data, "video_facets_retry");
       }
       state.totalCount = data.count || 0;
       state.rawCount = (data.raw_count != null ? data.raw_count : data.count) || 0;
@@ -7640,10 +7435,10 @@
               state._rebasedSortedTotal = state.totalCount || 0;
               silentRebaseSorted = true;
               silentAppendRows = [];
-              if (Array.isArray(data.genres)) renderGenreTags(data.genres);
-              if (Array.isArray(data.themes)) renderThemeTags(data.themes);
-              if (Array.isArray(data.backgrounds)) renderBackgroundTags(data.backgrounds);
-              if (Array.isArray(data.types)) renderExtTags(data.types, "video_facets_rebase");
+              if (applyFacets(data, "video_facets_rebase")) {
+                refresh({ nav: false });
+                return;
+              }
               clientLog("soft_silent_rebase_sorted", filterStateFields({
                 sort: state.sort || "",
                 prev_loaded: loadedTotal,
@@ -7770,10 +7565,7 @@
         state.rawCount = (data.raw_count != null ? data.raw_count : data.count) || 0;
         state.hasMore = !!data.has_more;
         state.offset = (data.videos || []).length;
-        renderGenreTags(data.genres || []);
-        renderThemeTags(data.themes || []);
-        renderBackgroundTags(data.backgrounds || []);
-        if (Array.isArray(data.types)) renderExtTags(data.types, "video_facets_reset");
+        applyFacets(data, "video_facets_reset");
         highlightNav();
         clientLog("refresh_filters_reset_done", filterStateFields({
           reason: "empty_result_folder_not_alive",
@@ -7807,10 +7599,7 @@
           state.rawCount = (data.raw_count != null ? data.raw_count : data.count) || 0;
           state.hasMore = !!data.has_more;
           state.offset = (data.videos || []).length;
-          renderGenreTags(data.genres || []);
-          renderThemeTags(data.themes || []);
-          renderBackgroundTags(data.backgrounds || []);
-          if (Array.isArray(data.types)) renderExtTags(data.types, "video_facets_mount_reset");
+          applyFacets(data, "video_facets_mount_reset");
           highlightNav();
           clientLog("refresh_mount_filter_reset_done", filterStateFields({
             reason: "empty_result_mount_filter_not_alive",
@@ -9685,44 +9474,6 @@
       refresh({ nav: false });
     });
 
-    $("genreTags").addEventListener("click", (e) => {
-      const reset = e.target.closest("[data-taxonomy-reset]");
-      if (reset) {
-        clientLog("taxonomy_filter_click", filterStateFields({
-          target_kind: "all",
-          target_value: "",
-          active_before: reset.classList.contains("active"),
-        }));
-        state.genre = "";
-        state.theme = "";
-        saveUiPrefs();
-        // Paint active state immediately; refresh used to hang behind a stuck
-        // soft by-ids await during metadata enrichment.
-        try { renderMergedTaxonomyTags(); } catch (_) {}
-        refresh({ nav: false });
-        return;
-      }
-      const btn = e.target.closest("[data-taxonomy-name]");
-      if (!btn) return;
-      const name = btn.dataset.taxonomyName || "";
-      const source = btn.dataset.taxonomySource === "theme" ? "theme" : "genre";
-      // 合并后的标签仍映射到原后端筛选轴；同名标签优先使用类型轴，
-      // 若当前就是主题筛选则保持主题轴，避免刷新后筛选含义跳变。
-      state.genre = source === "genre" ? name : "";
-      state.theme = source === "theme" ? name : "";
-      clientLog("taxonomy_filter_click", filterStateFields({
-        target_kind: source,
-        target_value: name,
-        has_genre: btn.dataset.taxonomyHasGenre === "1",
-        has_theme: btn.dataset.taxonomyHasTheme === "1",
-        active_before: btn.classList.contains("active"),
-      }));
-      saveUiPrefs();
-      try { renderMergedTaxonomyTags(); } catch (_) {}
-      refresh({ nav: false });
-    });
-
-    // 兼容旧节点：主题/背景目前不再在独立行展示，但保留点击入口以便旧缓存页面不报错。
     $("themeTags").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-theme]");
       if (!btn) return;

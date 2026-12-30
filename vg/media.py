@@ -1025,9 +1025,36 @@ def media_job_snapshot(item: dict, path: Path | None) -> dict | None:
     return snapshot
 
 
-def make_item_thumbnail(item: dict, ffmpeg: str, cache: Path, *, burst: bool = False) -> bool | None:
-    from uuid import uuid4
+def publish_item_thumbnails(entries: list[tuple[dict, dict, Path]]) -> int:
+    """把一批 (条目, 快照, 暂存图) 一次写库并发布。返回写入行数。"""
     from vg.disk_libs import patch_library_media_items
+
+    if not entries:
+        return 0
+    try:
+        saved = patch_library_media_items(
+            [snapshot for _item, snapshot, _pending in entries], fields=THUMB_RESULT_FIELDS
+        )
+        for item, snapshot, pending in entries:
+            # 写库成功的行，暂存图已被改名成正式图。
+            applied = saved and not (snapshot.get("has_thumb") and pending.exists())
+            if applied and media_item_signature(item) == media_item_signature(snapshot) and media_source_unchanged(snapshot):
+                for field in THUMB_RESULT_FIELDS:
+                    if field in snapshot:
+                        item[field] = snapshot[field]
+                    else:
+                        item.pop(field, None)
+        return saved
+    finally:
+        for _item, _snapshot, pending in entries:
+            pending.unlink(missing_ok=True)
+
+
+def make_item_thumbnail(
+    item: dict, ffmpeg: str, cache: Path, *, burst: bool = False, deferred: list | None = None
+) -> bool | None:
+    """截一张封面。给了 deferred 时只截图，结果放进去由 publish_item_thumbnails 成批写库。"""
+    from uuid import uuid4
     from vg.thumbs import clear_thumbnail_failure, mark_thumbnail_failure
 
     snapshot = media_job_snapshot(item, _video_file_for_thumb(item))
@@ -1036,6 +1063,7 @@ def make_item_thumbnail(item: dict, ffmpeg: str, cache: Path, *, burst: bool = F
     file_id = str(item.get("_thumb_id") or item.get("id") or "")
     out = thumb_path(cache, file_id)
     pending = out.with_name(f".{out.stem}.{uuid4().hex}.pending")
+    handed_off = False
     try:
         ok = make_thumbnail(ffmpeg, Path(snapshot["_media_source_path"]), pending, background=True, burst=burst)
         if not media_source_unchanged(snapshot):
@@ -1047,16 +1075,15 @@ def make_item_thumbnail(item: dict, ffmpeg: str, cache: Path, *, burst: bool = F
             snapshot["_thumb_target_path"] = str(out)
         else:
             mark_thumbnail_failure(snapshot, reason=snapshot.get("bad_reason") or "thumbnail_generation_failed")
-        saved = patch_library_media_items([snapshot], fields=THUMB_RESULT_FIELDS)
-        if saved and media_item_signature(item) == media_item_signature(snapshot) and media_source_unchanged(snapshot):
-            for field in THUMB_RESULT_FIELDS:
-                if field in snapshot:
-                    item[field] = snapshot[field]
-                else:
-                    item.pop(field, None)
+        if deferred is not None:
+            deferred.append((item, snapshot, pending))
+            handed_off = True
+            return bool(ok)
+        saved = publish_item_thumbnails([(item, snapshot, pending)])
         return bool(ok) if saved else None
     finally:
-        pending.unlink(missing_ok=True)
+        if not handed_off:
+            pending.unlink(missing_ok=True)
 
 
 def _persist_probed_items(items: list[dict]) -> None:

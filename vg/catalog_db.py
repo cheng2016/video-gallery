@@ -418,6 +418,39 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             "INSERT OR REPLACE INTO meta(key, value) VALUES ('catalog_schema', ?)",
             (str(CATALOG_DB_SCHEMA),),
         )
+    _backfill_taxonomy(conn)
+
+
+def _backfill_taxonomy(conn: sqlite3.Connection) -> None:
+    """主题/背景规则升级后重分类旧行。筛选走 SQL 列，只在内存里重算不够。"""
+    from vg.taxonomy import TAXONOMY_VERSION, ensure_video_taxonomy
+
+    if _meta_get(conn, "taxonomy_ver") == str(TAXONOMY_VERSION):
+        return
+    root_s = _meta_get(conn, "root") or ""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for video_row in conn.execute("SELECT id, data FROM videos").fetchall():
+            item = _decode_row(video_row)
+            if not item or item.get("taxonomy_ver") == TAXONOMY_VERSION:
+                continue
+            ensure_video_taxonomy(item)
+            columns = _query_columns(item, root_s)
+            conn.execute(
+                "UPDATE videos SET data=?, search_text=?, themes_text=?, backgrounds_text=? WHERE id=?",
+                (
+                    json.dumps(item, ensure_ascii=False, separators=(",", ":")),
+                    columns[8],
+                    columns[10],
+                    columns[11],
+                    video_row["id"],
+                ),
+            )
+        _meta_set(conn, "taxonomy_ver", str(TAXONOMY_VERSION))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def _meta_get(conn: sqlite3.Connection, key: str, default: str | None = None) -> str | None:
@@ -1208,8 +1241,16 @@ def facets_from_rows(
     include_descendants: bool = True,
     ext: str = "",
     include_other_types: bool = False,
+    genre: str = "",
+    theme: str = "",
+    background: str = "",
 ) -> dict:
-    """Count the three tag axes, folders and available formats in one pass."""
+    """Count the three tag axes, folders and available formats in one pass.
+
+    格式、主题、背景互相联动：每一行应用另外两行的已选值，不应用自己的。
+    已选值在当前目录范围内存在、但与另外两行组合后为 0 时仍返回（count=0），
+    范围内根本没有的值不返回，前端据此清掉。
+    """
     folder_n = _norm_rel(folder)
     prefix = folder_n + "/"
     ext_n = str(ext or "").lower()
@@ -1219,14 +1260,24 @@ def facets_from_rows(
     type_counts: dict[str, int] = {}
     folder_counts: dict[str, int] = {}
     tag_counts = {column: {} for column in ("genres_text", "themes_text", "backgrounds_text")}
+    genre_token = f"|{genre}|" if genre else ""
+    theme_token = f"|{theme}|" if theme else ""
+    background_token = f"|{background}|" if background else ""
+    has_ext = has_theme = has_background = False
     for row in rows:
         path = row.get("folder") or ""
         if folder_n and path != folder_n and not (include_descendants and path.startswith(prefix)):
             continue
         ext_value = row.get("ext") or ""
         matches = not ext_n or ext_value == ext_n
+        genre_ok = not genre_token or genre_token in (row.get("genres_text") or "")
+        theme_ok = not theme_token or theme_token in (row.get("themes_text") or "")
+        background_ok = not background_token or background_token in (row.get("backgrounds_text") or "")
+        has_ext = has_ext or ext_value == ext_n
+        has_theme = has_theme or bool(theme_token and theme_ok)
+        has_background = has_background or bool(background_token and background_ok)
         # The format picker stays switchable while the other facets follow ext.
-        if ext_value and (matches or include_other_types):
+        if ext_value and genre_ok and theme_ok and background_ok and (matches or include_other_types):
             key = str(ext_value).strip().lower()
             if key:
                 type_counts[key] = type_counts.get(key, 0) + 1
@@ -1234,6 +1285,10 @@ def facets_from_rows(
             continue
         folder_counts[path] = folder_counts.get(path, 0) + 1
         for column, counts in tag_counts.items():
+            if column == "themes_text" and not (genre_ok and background_ok):
+                continue
+            if column == "backgrounds_text" and not (genre_ok and theme_ok):
+                continue
             tokens = row.get(column)
             if not tokens or tokens == "||":
                 continue
@@ -1241,6 +1296,12 @@ def facets_from_rows(
                 if value:
                     counts[value] = counts.get(value, 0) + 1
 
+    if ext_n and has_ext and include_other_types:
+        type_counts.setdefault(ext_n, 0)
+    if has_theme:
+        tag_counts["themes_text"].setdefault(theme, 0)
+    if has_background:
+        tag_counts["backgrounds_text"].setdefault(background, 0)
     result = {
         column.removesuffix("_text"): [
             {"id": value, "name": value, "count": count}

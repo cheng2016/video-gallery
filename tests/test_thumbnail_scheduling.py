@@ -29,16 +29,11 @@ class ThumbnailSchedulingTests(unittest.TestCase):
     def test_meta_worker_count_reserves_cpu_for_scanning_and_thumbnails(self) -> None:
         from vg.util import meta_worker_count
 
-        with mock.patch("vg.util.os.cpu_count", return_value=16):
-            self.assertEqual(meta_worker_count(500), 4)
-        with mock.patch("vg.util.os.cpu_count", return_value=2):
-            self.assertEqual(meta_worker_count(500), 1)
+        for cpus, expected in ((2, 1), (4, 2), (8, 4), (12, 6), (16, 8), (64, 8)):
+            with mock.patch("vg.util.os.cpu_count", return_value=cpus):
+                self.assertEqual(meta_worker_count(500), expected, cpus)
         with mock.patch("vg.util.os.cpu_count", return_value=16):
             self.assertEqual(meta_worker_count(3), 3)
-        with mock.patch("vg.util.os.cpu_count", return_value=12):
-            self.assertEqual(meta_worker_count(500), 3)
-        with mock.patch("vg.util.os.cpu_count", return_value=64):
-            self.assertEqual(meta_worker_count(500), 4)
 
     def test_background_ffmpeg_is_single_thread_and_low_priority(self) -> None:
         with TemporaryDirectory() as td:

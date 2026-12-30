@@ -389,8 +389,8 @@ def _store_video_response(key: tuple, response: Response) -> None:
     _log_cached_page(g._video_page_counts, hit=False, size=size)
 
 
-def invalidate_response_caches() -> None:
-    """片库一代变了就清空列表和目录树的内存响应缓存。"""
+def invalidate_response_caches(*, keep_tree: bool = False) -> None:
+    """片库一代变了就清空列表和目录树的内存响应缓存。keep_tree：只改了封面。"""
     global _video_response_cache_bytes
     with diagnostic_timed_lock(
         _video_response_cache_lock,
@@ -398,11 +398,12 @@ def invalidate_response_caches() -> None:
     ):
         _video_response_cache.clear()
         _video_response_cache_bytes = 0
-    with diagnostic_timed_lock(
-        _tree_payload_cache_lock,
-        "tree_payload_cache_invalidate",
-    ):
-        _tree_payload_cache.clear()
+    if not keep_tree:
+        with diagnostic_timed_lock(
+            _tree_payload_cache_lock,
+            "tree_payload_cache_invalidate",
+        ):
+            _tree_payload_cache.clear()
     global _warm_generation
     _warm_generation = None
 
@@ -1194,7 +1195,7 @@ def _tree_cache_key(lib: str) -> tuple:
     # 扫描/更新只在序列化时盖上状态字段。重的目录树按片库身份做键，
     # 后台计数从 updating True 变成 False 时不必重建整棵树。
     return (
-        int(STATE.get("lib_gen") or 0),
+        int(STATE.get("lib_gen") or 0) - int(STATE.get("thumb_only_gen") or 0),
         id(STATE.get("videos")),
         (lib or "").strip().casefold(),
     )
@@ -2010,23 +2011,48 @@ def _prepare_video_query(
             include_descendants=not has_children,
         )
     folder_ms = (time.perf_counter() - folder_started) * 1000.0
-    scoped_types = _extension_facets(videos)
-    if ext_n:
-        videos = [v for v in videos if (v.get("ext") or "").lower() == ext_n]
+    def of_ext(items: list[dict]) -> list[dict]:
+        if not ext_n:
+            return items
+        return [v for v in items if (v.get("ext") or "").lower() == ext_n]
+
+    def of_theme(items: list[dict]) -> list[dict]:
+        if not theme:
+            return items
+        return [v for v in items if theme in ensure_video_taxonomy(v)[0]]
+
+    def of_background(items: list[dict]) -> list[dict]:
+        if not background:
+            return items
+        return [v for v in items if background in ensure_video_taxonomy(v)[1]]
 
     taxonomy_started = time.perf_counter()
-    scoped_genres = _genre_facets(videos)
-    scoped_themes, scoped_backgrounds = taxonomy_facets_pair(videos)
-    scoped_subs = _subfolder_facets(videos, category, folder)
+    ext_videos = of_ext(videos)
+    scoped_genres = _genre_facets(ext_videos)
+    scoped_subs = _subfolder_facets(ext_videos, category, folder)
+    base = videos
+    if genre:
+        base = [v for v in base if genre in ensure_video_genres(v)]
+    ext_base = of_ext(base)
+    # 格式、主题、背景互相联动：每一行应用另外两行的已选值，不应用自己的。
+    scoped_types = _extension_facets(of_background(of_theme(base)))
+    scoped_themes, scoped_backgrounds = taxonomy_facets_pair(of_background(ext_base))
+    if theme or background:
+        scoped_backgrounds = taxonomy_facets_pair(of_theme(ext_base))[1]
+    # 已选值在范围内存在、但组合后为 0 时仍返回，避免出现看不见的过滤条件。
+    if ext_n and of_ext(videos) and not any(row["id"] == ext_n for row in scoped_types):
+        label = ext_n.lstrip(".")
+        scoped_types.append({"id": ext_n, "ext": ext_n, "label": label, "name": label, "count": 0})
+    for value, facet_rows, of_value in (
+        (theme, scoped_themes, of_theme),
+        (background, scoped_backgrounds, of_background),
+    ):
+        if value and not any(row["name"] == value for row in facet_rows) and of_value(videos):
+            facet_rows.append({"id": value, "name": value, "count": 0})
     taxonomy_ms = (time.perf_counter() - taxonomy_started) * 1000.0
 
     selected_filter_started = time.perf_counter()
-    if genre:
-        videos = [v for v in videos if genre in ensure_video_genres(v)]
-    if theme:
-        videos = [v for v in videos if theme in ensure_video_taxonomy(v)[0]]
-    if background:
-        videos = [v for v in videos if background in ensure_video_taxonomy(v)[1]]
+    videos = of_background(of_theme(ext_base))
     selected_filter_ms = (time.perf_counter() - selected_filter_started) * 1000.0
 
     raw_count = len(videos)
@@ -2319,6 +2345,7 @@ def api_videos():
                         facets_from_rows(
                             rows, category=category, folder=folder, ext=ext,
                             include_descendants=include_descendants, include_other_types=True,
+                            genre=genre, theme=theme, background=background,
                         )
                         for rows in facet_rowsets
                     ]

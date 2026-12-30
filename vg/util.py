@@ -64,9 +64,9 @@ def thumb_worker_count(total: int = 0, *, burst: bool = False) -> int:
 
 
 def meta_worker_count(total: int = 0) -> int:
-    """批量 ffprobe 要压在目录遍历和抽帧之下，避免抢光 CPU。"""
+    """批量 ffprobe 的线程数：逻辑核的一半，上限 8。探测排在扫描和抽帧之后才开跑。"""
     cpus = max(1, os.cpu_count() or 4)
-    n = max(1, min(4, cpus // 4))
+    n = max(1, min(8, cpus // 2))
     if total > 0:
         n = max(1, min(n, total))
     return n

@@ -736,12 +736,16 @@ def patch_library_media_items(items: list[dict], *, fields: tuple) -> int:
         for current in STATE.get("scan_live") or []:
             patch_current(current)
         STATE["lib_gen"] = int(STATE.get("lib_gen") or 0) + 1
+        # 目录树只有目录名和数量。只改封面时记一笔，树缓存键把这部分代际扣掉。
+        thumbs_only = all(field in THUMB_RESULT_FIELDS for field in fields)
+        if thumbs_only:
+            STATE["thumb_only_gen"] = int(STATE.get("thumb_only_gen") or 0) + 1
 
     invalidate_query_caches()
     try:
         from vg.web import invalidate_response_caches
 
-        invalidate_response_caches()
+        invalidate_response_caches(keep_tree=thumbs_only)
     except ImportError:
         pass
     except Exception as exc:

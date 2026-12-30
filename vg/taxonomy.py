@@ -10,7 +10,10 @@ import re
 import unicodedata
 from pathlib import PurePath
 
-TAXONOMY_VERSION = 1
+TAXONOMY_VERSION = 4
+
+# 只在目录名完全相同时才算数的词：单独出现在片名里太容易误判（成人礼、长大成人）。
+FOLDER_ONLY_KEYS: dict[str, frozenset[str]] = {"成人": frozenset({"成人", "av"})}
 
 # Broad content subjects.  Keep this intentionally smaller and more stable
 # than the legacy genre vocabulary so the right-side filter remains useful.
@@ -20,9 +23,10 @@ THEME_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("爱情", ("爱情", "恋爱", "浪漫", "言情", "romance", "love")),
     ("剧情", ("剧情", "文艺", "drama")),
     ("科幻", ("科幻", "星际", "太空", "宇宙", "science fiction", "sci-fi", "scifi")),
-    ("奇幻", ("奇幻", "魔幻", "魔法", "fantasy")),
+    ("奇幻", ("奇幻", "魔幻", "魔法", "玄幻", "修仙", "修真", "fantasy")),
     ("悬疑", ("悬疑", "推理", "侦探", "mystery", "detective")),
-    ("恐怖", ("恐怖", "灵异", "鬼片", "horror")),
+    ("恐怖", ("恐怖", "灵异", "鬼片", "吸血鬼", "horror")),
+    ("惊悚", ("惊悚", "thriller")),
     ("犯罪", ("犯罪", "警匪", "刑侦", "黑帮", "crime", "gangster")),
     ("战争", ("战争", "战火", "抗战", "二战", "军事", "war")),
     ("冒险", ("冒险", "探险", "adventure")),
@@ -36,6 +40,17 @@ THEME_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("历史", ("历史", "传记", "年代", "history", "biography")),
     ("灾难", ("灾难", "末日", "disaster", "apocalypse")),
     ("励志", ("励志", "奋斗", "inspirational")),
+    ("治愈", ("治愈", "温馨", "healing")),
+    ("青春", ("青春", "youth")),
+    ("超级英雄", ("超级英雄", "超英", "漫威", "superhero")),
+    ("谍战", ("谍战", "间谍", "特工", "spy")),
+    ("神话", ("神话", "童话", "myth", "fairy tale")),
+    ("美食", ("美食", "料理", "烹饪", "food")),
+    ("综艺", ("综艺", "真人秀", "脱口秀", "晚会", "春晚", "相声", "小品", "reality show", "standup")),
+    ("戏曲", ("戏曲", "京剧", "越剧", "黄梅戏")),
+    ("短片", ("短片", "微电影")),
+    ("成人", ("成人片", "成人影片", "成人电影", "成人视频", "情色", "色情", "三级片", "无码", "18禁",
+              "r18", "porn", "erotic")),
 )
 
 # Narrative settings/contexts, deliberately separate from content subjects.
@@ -47,14 +62,16 @@ BACKGROUND_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("医疗", ("医院", "医生", "医疗", "hospital", "medical")),
     ("宫廷", ("宫廷", "宫斗", "后宫", "皇宫", "palace")),
     ("古代", ("古装", "古代", "朝代", "costume", "period drama")),
+    ("民国", ("民国",)),
     ("警务", ("警察", "警匪", "公安", "刑侦", "police")),
     ("军旅", ("军旅", "军事", "部队", "战场", "military")),
+    ("律政", ("律政", "法庭", "courtroom")),
     ("西部", ("西部", "牛仔", "western")),
     ("公路", ("公路", "自驾", "road trip")),
     ("旅行", ("旅行", "旅游", "travel")),
     ("自然", ("自然", "动物", "野生", "nature", "wildlife")),
     ("太空", ("星际", "太空", "宇宙", "space")),
-    ("未来", ("未来", "赛博朋克", "future", "futuristic", "cyberpunk")),
+    ("未来", ("未来", "赛博朋克", "机甲", "机器人", "future", "futuristic", "cyberpunk", "robot", "mecha")),
     ("末日", ("末日", "丧尸", "僵尸", "apocalypse", "zombie")),
     ("海洋", ("海洋", "海岛", "水下", "ocean", "underwater")),
 )
@@ -99,7 +116,7 @@ def classify_video_taxonomy(rel: str, name: str = "") -> tuple[list[str], list[s
         # Preserve definition order within each score, including ties at the limit.
         exact, direct, partial = [], [], []
         for label, keys, words, phrases, substrings in rules:
-            if not keys.isdisjoint(folders):
+            if not keys.isdisjoint(folders) or not FOLDER_ONLY_KEYS.get(label, frozenset()).isdisjoint(folders):
                 exact.append(label)
             elif not words.isdisjoint(tokens) or any(p.search(text) for p in phrases):
                 direct.append(label)

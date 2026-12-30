@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import datetime
 from pathlib import Path
 
@@ -72,6 +72,7 @@ from vg.media import (
     _video_file_for_thumb,
     make_item_thumbnail,
     media_job_snapshot,
+    publish_item_thumbnails,
     start_metadata_enrichment,
 )
 from vg.signatures import file_fingerprint
@@ -95,6 +96,8 @@ def _same_root(a: str | Path | None, b: str | Path | None) -> bool:
 
 
 SCAN_WALK_JOB_CAP = 64
+# 批量补图的结果攒这么久写一次库。
+THUMB_PUBLISH_INTERVAL_S = 1.0
 SCAN_WALK_SPLIT_MIN_CHILDREN = 8
 # 仅 fuse：初始展开会持续拆胖节点直到触及 job_cap / 负载均衡，
 # 而不是死停在深度 2。
@@ -1569,6 +1572,20 @@ def generate_thumbs_parallel(
     skipped_n = 0
     done = 0
     last_log_i = 0
+    deferred: deque = deque()
+    last_publish = time.monotonic()
+
+    def publish() -> None:
+        entries = []
+        while deferred:
+            entries.append(deferred.popleft())
+        try:
+            publish_item_thumbnails(entries)
+        except Exception as exc:
+            from vg.util import log_error
+
+            log_error("thumbnail_batch_publish_failed", exc, cache=cache)
+
     def one(item: dict) -> bool | None:
         try:
             # ffprobe already proved that audio-only/corrupt containers cannot
@@ -1585,7 +1602,7 @@ def generate_thumbs_parallel(
                         return True
                 except OSError:
                     pass
-            return make_item_thumbnail(item, ffmpeg, cache, burst=burst)
+            return make_item_thumbnail(item, ffmpeg, cache, burst=burst, deferred=deferred)
         except Exception:
             return False
 
@@ -1599,7 +1616,19 @@ def generate_thumbs_parallel(
         )
         future_items.setdefault(future, []).append(item)
 
-    for future in as_completed(future_items):
+    unfinished = set(future_items)
+    finished: list = []
+    while unfinished or finished:
+        if time.monotonic() - last_publish >= THUMB_PUBLISH_INTERVAL_S:
+            publish()
+            last_publish = time.monotonic()
+        if not finished:
+            ready, unfinished = wait(
+                unfinished, timeout=THUMB_PUBLISH_INTERVAL_S, return_when=FIRST_COMPLETED
+            )
+            finished = list(ready)
+            continue
+        future = finished.pop()
         try:
             result = future.result()
             ok = bool(result)
@@ -1636,6 +1665,7 @@ def generate_thumbs_parallel(
             except Exception as exc:
                 fail_n += 1
                 log(f"[预览图] 更新状态失败 {name}: {exc}")
+    publish()
     from vg.diagnostics import perf as diagnostic_perf
 
     diagnostic_perf(
