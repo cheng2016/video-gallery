@@ -5676,7 +5676,7 @@
       return cleared;
     }
 
-    function renderSubTags(levels) {
+    function renderSubTags(levels, authoritative) {
       const started = clientNow();
       const box = $("subFolderRows");
       const rows = levels || [];
@@ -5715,13 +5715,14 @@
         // 这里收到 levels=[] 是"假空"，如果已有 rows 就必须保留 DOM，否则
         // 用户会看到吸顶栏从「3 个子目录标签」瞬间变成「1 个全部」。
         // 只有初始 DOM 本来就没有 rows 时才真正清空。
-        if (beforeDom.rows === 0) {
+        // 首屏响应（facets_included）的空层级是真的没有子目录，要清掉旧行。
+        if (authoritative || beforeDom.rows === 0) {
           box.innerHTML = "";
           syncSubfolderOverflow("render_cleared");
           renderStickyFilterRow();
           clientLog("subfolder_render_cleared", {
             elapsed_ms: Number(clientElapsedMs(started).toFixed(1)),
-            reason: "api_levels_empty_initial_empty",
+            reason: authoritative ? "api_levels_empty" : "api_levels_empty_initial_empty",
             level_count: rows.length,
             category: state.category || "",
             folder: state.folder || "",
@@ -7611,7 +7612,7 @@
       refreshStage("subfolder_render_start", {
         level_count: Array.isArray(data.subfolder_levels) ? data.subfolder_levels.length : 0,
       });
-      renderSubTags(data.subfolder_levels || []);
+      renderSubTags(data.subfolder_levels || [], data.facets_included === true);
       refreshStage("subfolder_render_done", {
         stage_elapsed_ms: Number(clientElapsedMs(subfolderRenderStarted).toFixed(1)),
         dom_rows: $("subFolderRows")?.querySelectorAll(".filter-row").length || 0,

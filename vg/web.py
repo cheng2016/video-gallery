@@ -2638,6 +2638,9 @@ def api_videos():
         "subfolder_levels": subfolder_levels,
         "view": view if view in ("series", "flat") else "flat",
         "lib": lib,
+        # 内存路径每一页都算完整的统计和层级，空就是真的没有，前端据此清掉旧行。
+        # SQL 路径只在首屏带，所以那边是 offset == 0。
+        "facets_included": True,
     }
     serialize_started = time.perf_counter()
     _log_video_page_coverage(slim, offset=offset, total=total, path="memory")

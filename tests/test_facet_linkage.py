@@ -95,8 +95,16 @@ class _FacetCases:
         else:
             self.assertEqual(data["themes"], [])
 
+    def test_facets_included_matches_what_the_page_carries(self) -> None:
+        # 内存路径每页都带完整统计；SQL 路径只在首屏带。
+        self.assertIs(self.get(view=self.view, offset=0)["facets_included"], True)
+        self.assertIs(self.get(view=self.view, offset=1)["facets_included"], self.later_pages_included)
+
 
 class SqlFacetTests(_FacetCases, unittest.TestCase):
+    view = "flat"
+    later_pages_included = False
+
     def setUp(self) -> None:
         base = Path(tempfile.mkdtemp(prefix="vg-facet-"))
         self.addCleanup(shutil.rmtree, base, ignore_errors=True)
@@ -116,6 +124,9 @@ class SqlFacetTests(_FacetCases, unittest.TestCase):
 
 
 class MemoryFacetTests(_FacetCases, unittest.TestCase):
+    view = "series"
+    later_pages_included = True
+
     def setUp(self) -> None:
         web.invalidate_response_caches()
         for patcher in (
