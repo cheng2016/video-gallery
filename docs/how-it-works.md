@@ -10,7 +10,7 @@
 
 ## 2. 封面墙
 
-扫描完成后左侧按 **频道 / 盘** 浏览，中间是封面墙。可按类型、格式筛选，也可用拼音 / `ext:mkv` 搜索。
+扫描完成后左侧按 **频道 / 盘** 浏览，中间是封面墙。可按格式、主题、背景筛选（三行随频道联动），也可用拼音 / `ext:mkv` / `theme:科幻` 搜索。扫描过程中页面顶部显示进度面板。
 
 ![封面墙](images/02-cover-wall.jpg)
 
@@ -31,6 +31,6 @@ Windows 免安装包见 [Releases](https://github.com/cheng2016/video-gallery/re
 
 ### 隐私与反馈
 
-- 顶栏 **隐私**：可关预览图加密；可选缓存写在程序目录或视频盘 `.video_gallery_cache`。  
+- 顶栏 **设置**：可关预览图加密；可选缓存写在程序目录或视频盘 `.video_gallery_cache`；时长和音频探测默认关闭。  
 - macOS 预览图/转码推荐先运行 `brew install ffmpeg`；局域网被拦截时在系统防火墙中允许 Python 接收连接。
-- 顶栏 **反馈** → [中文 Issues 模板](https://github.com/cheng2016/video-gallery/issues/new/choose)（扫不到 / 没声音 / 封面错）。
+- **设置 → 反馈问题** → [中文 Issues 模板](https://github.com/cheng2016/video-gallery/issues/new/choose)（扫不到 / 没声音 / 封面错）。

@@ -26,7 +26,7 @@ build.bat
 
 推荐：winget install ffmpeg
 
-搜索：拼音 / ext:mkv / genre:动作 / actor:姓名
+搜索：拼音 / ext:mkv / theme:科幻 / background:太空 / actor:姓名
 ```
 
 把 `docs/images/demo.gif` 与三张步骤图贴进 Release 说明可显著提高下载转化。

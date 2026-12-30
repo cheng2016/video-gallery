@@ -44,7 +44,7 @@
 - `find_duplicate_groups()`：纯函数，供清理界面使用；
 - `mark_duplicates()`：使用同一分组结果，只负责写入运行时角标。
 
-规则仍是同名，或大小完全相同且不小于 `MIN_VIDEO_FILE_BYTES`。修改重复规则时
+规则是大小完全相同（不小于 `MIN_VIDEO_FILE_BYTES`）且内容指纹一致。指纹取头、中、尾三段采样，不做全文件哈希；播放列表和 TS 合集不参与。修改重复规则时
 只改这个模块，并同时运行 `tests/test_duplicates.py` 与
 `tests/test_cleanup_scope.py`。
 
@@ -55,6 +55,18 @@
 
 `duration_h` / `bad` 属于持久化平面。API 对缺 `duration_h` 的行会从数字
 `duration` 现算，封面角标才能在静默刷新后跟上。
+
+## 分类与回填
+
+`themes` / `backgrounds` 由 `vg/taxonomy.py` 按路径和文件名推断。列表筛选读 SQL 列，
+所以修改词表时必须增大 `TAXONOMY_VERSION`；打开目录库时 `_backfill_taxonomy`
+按版本重写旧行。
+
+## 预览图发布
+
+批量补图先写 `.pending` 暂存图，约每 1 秒由 `publish_item_thumbnails` 一次写库并改名。
+页面单独请求的封面立即写入。只改封面字段时增加 `lib_gen` 和 `thumb_only_gen`，
+目录树缓存键用两者之差，因此树缓存保留。
 
 ## 双平面
 
