@@ -2271,6 +2271,18 @@
           </div>
         </section>
         <section class="settings-section">
+          <h3>内容显示</h3>
+          <div class="settings-list">
+            <label class="settings-option">
+              <input type="checkbox" id="showAdultThemes" />
+              <span>
+                <strong>显示成人类主题标签</strong>
+                <small>关闭时不显示成人、性、暴力等筛选标签（默认关闭）。</small>
+              </span>
+            </label>
+          </div>
+        </section>
+        <section class="settings-section">
           <h3>性能诊断</h3>
           <div class="settings-list">
             <label class="settings-option">
@@ -11819,6 +11831,7 @@
         $("privacyEncrypt").checked = !!data.encrypt_thumbs;
         $("probeVideoDuration").checked = !!data.probe_video_duration;
         $("probeVideoAudio").checked = !!data.probe_video_audio;
+        $("showAdultThemes").checked = !!data.show_adult_themes;
         $("fullLogging").checked = !!data.full_logging;
         const loc = data.cache_location === "disk" ? "disk" : "program";
         document.querySelectorAll('input[name="privacyCacheLoc"]').forEach((el) => {
@@ -11840,6 +11853,7 @@
       const encrypt = !!($("privacyEncrypt") && $("privacyEncrypt").checked);
       const probe_video_duration = !!($("probeVideoDuration") && $("probeVideoDuration").checked);
       const probe_video_audio = !!($("probeVideoAudio") && $("probeVideoAudio").checked);
+      const show_adult_themes = !!($("showAdultThemes") && $("showAdultThemes").checked);
       const full_logging = !!($("fullLogging") && $("fullLogging").checked);
       const locEl = document.querySelector('input[name="privacyCacheLoc"]:checked');
       const cache_location = (locEl && locEl.value) || "program";
@@ -11852,6 +11866,7 @@
             cache_location,
             probe_video_duration,
             probe_video_audio,
+            show_adult_themes,
             full_logging,
           }),
         });
@@ -11863,6 +11878,7 @@
         state._fullLogging = !!data.full_logging;
         $("privacyModal").classList.remove("open");
         alert(data.msg || "已保存");
+        // refresh 后若当前主题在成人类且开关关闭，applyFacets 会清掉无效选择。
         try { await refresh(); } catch (_) {}
       } catch (e) {
         alert("保存失败: " + e);

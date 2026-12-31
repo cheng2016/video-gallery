@@ -118,6 +118,7 @@ from vg.state import (
     video_query_cache_get,
     video_query_cache_put,
 )
+from vg.privacy import sanitize_theme_filter, visible_theme_facets
 from vg.taxonomy import ensure_video_taxonomy, taxonomy_facets_pair
 from vg.thumb_jobs import (
     THUMB_PRIORITY_VISIBLE,
@@ -1358,7 +1359,8 @@ def _build_tree_payload(lib: str) -> dict:
         "tree": tree,
         "types": types,
         "genres": genres,
-        "themes": themes,
+        # 缓存仍存完整主题；仅响应当下按成人开关隐藏。
+        "themes": visible_theme_facets(themes),
         "backgrounds": backgrounds,
         "categories": categories,
         "count": count,
@@ -1818,6 +1820,9 @@ def _prepare_video_query(
 ) -> tuple:
     """Build one complete filtered/faceted/sorted result for /api/videos."""
     query_started = time.perf_counter()
+    theme = sanitize_theme_filter(theme)
+    if parsed.get("theme"):
+        parsed["theme"] = sanitize_theme_filter(parsed["theme"])
     scope_started = time.perf_counter()
     videos = list(videos_for_scope(lib or None))
     videos = filter_videos_by_scope(videos, category=category)
@@ -1873,6 +1878,7 @@ def _prepare_video_query(
     scoped_themes, scoped_backgrounds = taxonomy_facets_pair(of_background(ext_base))
     if theme or background:
         scoped_backgrounds = taxonomy_facets_pair(of_theme(ext_base))[1]
+    scoped_themes = visible_theme_facets(scoped_themes)
     # 已选值在范围内存在、但组合后为 0 时仍返回，避免出现看不见的过滤条件。
     if ext_n and of_ext(videos) and not any(row["id"] == ext_n for row in scoped_types):
         label = ext_n.lstrip(".")
@@ -1969,6 +1975,10 @@ def api_videos():
         background = parsed["background"]
     if parsed.get("category") and not category:
         category = parsed["category"]
+    # 成人开关关闭时，丢掉成人类主题筛选（标签集合只维护在 taxonomy.ADULT_THEME_DEFS）。
+    theme = sanitize_theme_filter(theme)
+    if parsed.get("theme"):
+        parsed["theme"] = sanitize_theme_filter(parsed["theme"])
     sort = request.args.get("sort", "mtime_desc").strip().lower()
     lib = (request.args.get("lib") or "").strip()
 
@@ -2276,7 +2286,7 @@ def api_videos():
                 "limit": limit,
                 "has_more": offset + len(slim) < total,
                 "genres": facets["genres"],
-                "themes": facets["themes"],
+                "themes": visible_theme_facets(facets["themes"]),
                 "backgrounds": facets["backgrounds"],
                 "subfolders": facets["subfolders"],
                 "types": facets.get("types") or [],

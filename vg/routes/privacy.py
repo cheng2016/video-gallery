@@ -23,12 +23,14 @@ def register(app) -> None:
         probe_duration = data.get("probe_video_duration")
         probe_audio = data.get("probe_video_audio")
         full_logging = data.get("full_logging")
+        show_adult_themes = data.get("show_adult_themes")
         if (
             encrypt is None
             and location is None
             and probe_duration is None
             and probe_audio is None
             and full_logging is None
+            and show_adult_themes is None
         ):
             return jsonify({"ok": False, "msg": "未提供设置项"}), 400
         if (
@@ -49,6 +51,9 @@ def register(app) -> None:
             ),
             probe_video_audio=bool(probe_audio) if probe_audio is not None else None,
             full_logging=bool(full_logging) if full_logging is not None else None,
+            show_adult_themes=(
+                bool(show_adult_themes) if show_adult_themes is not None else None
+            ),
         )
         tips = []
         if encrypt is not None and bool(encrypt) != before["encrypt_thumbs"]:
@@ -115,6 +120,15 @@ def register(app) -> None:
                 "全量性能日志已开启；高频请求会逐条打印。"
                 if after["full_logging"]
                 else "全量性能日志已关闭；保留阶段汇总、慢操作和全部异常。"
+            )
+        if (
+            show_adult_themes is not None
+            and after["show_adult_themes"] != before["show_adult_themes"]
+        ):
+            tips.append(
+                "成人类主题标签已显示。"
+                if after["show_adult_themes"]
+                else "成人类主题标签已隐藏。"
             )
         return jsonify({
             "ok": True,

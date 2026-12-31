@@ -189,6 +189,30 @@ class PrivacyModeTests(unittest.TestCase):
         disabled = set_privacy(full_logging=False)
         self.assertFalse(disabled["full_logging"])
 
+    def test_adult_themes_default_off_and_filter_facets(self):
+        from vg.privacy import sanitize_theme_filter, visible_theme_facets
+
+        self.assertFalse(privacy_snapshot()["show_adult_themes"])
+        self.assertEqual(sanitize_theme_filter("AV"), "")
+        self.assertEqual(sanitize_theme_filter("科幻"), "科幻")
+        rows = [
+            {"id": "科幻", "name": "科幻", "count": 3},
+            {"id": "AV", "name": "AV", "count": 2},
+            {"id": "里番", "name": "里番", "count": 1},
+        ]
+        self.assertEqual(
+            [row["name"] for row in visible_theme_facets(rows)],
+            ["科幻"],
+        )
+        enabled = set_privacy(show_adult_themes=True)
+        self.assertTrue(enabled["show_adult_themes"])
+        self.assertEqual(sanitize_theme_filter("AV"), "AV")
+        self.assertEqual(
+            [row["name"] for row in visible_theme_facets(rows)],
+            ["科幻", "AV", "里番"],
+        )
+        set_privacy(show_adult_themes=False)
+
 
 if __name__ == "__main__":
     unittest.main()

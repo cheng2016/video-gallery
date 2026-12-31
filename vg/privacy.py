@@ -37,6 +37,35 @@ def full_logging_enabled() -> bool:
     return bool(load_prefs().get("full_logging", False))
 
 
+def show_adult_themes_enabled() -> bool:
+    """Whether adult theme chips (AV/里番/…) appear in filters. Default OFF."""
+    return bool(load_prefs().get("show_adult_themes", False))
+
+
+def sanitize_theme_filter(theme: str) -> str:
+    """Drop adult theme filters while the adult switch is off."""
+    value = str(theme or "").strip()
+    if not value or show_adult_themes_enabled():
+        return value
+    from vg.taxonomy import ADULT_THEME_LABELS
+
+    return "" if value in ADULT_THEME_LABELS else value
+
+
+def visible_theme_facets(facets: list[dict] | None) -> list[dict]:
+    """Hide adult theme facet chips unless the settings switch is on."""
+    rows = list(facets or [])
+    if show_adult_themes_enabled():
+        return rows
+    from vg.taxonomy import ADULT_THEME_LABELS
+
+    return [
+        row
+        for row in rows
+        if (row.get("name") or row.get("id")) not in ADULT_THEME_LABELS
+    ]
+
+
 def refresh_logging_runtime() -> bool:
     enabled = full_logging_enabled()
     from vg.diagnostics import set_full_logging
@@ -53,6 +82,7 @@ def privacy_snapshot() -> dict:
         "probe_video_duration": probe_duration_enabled(),
         "probe_video_audio": probe_audio_enabled(),
         "full_logging": full_logging_enabled(),
+        "show_adult_themes": show_adult_themes_enabled(),
         "cache_path": str(VGDATA_DIR.resolve()),
         "cache_hint": (
             "每个视频盘根目录下的 .video_gallery_cache"
@@ -70,6 +100,7 @@ def set_privacy(
     probe_video_duration: bool | None = None,
     probe_video_audio: bool | None = None,
     full_logging: bool | None = None,
+    show_adult_themes: bool | None = None,
 ) -> dict:
     """Persist settings. cache_location change needs remount/rescan to take full effect."""
     before_full_logging = full_logging_enabled()
@@ -85,6 +116,8 @@ def set_privacy(
         kwargs["probe_video_audio"] = bool(probe_video_audio)
     if full_logging is not None:
         kwargs["full_logging"] = bool(full_logging)
+    if show_adult_themes is not None:
+        kwargs["show_adult_themes"] = bool(show_adult_themes)
     if kwargs:
         save_prefs(**kwargs)
     enabled = refresh_logging_runtime()

@@ -541,6 +541,8 @@ class UiControlLayoutTests(unittest.TestCase):
         self.assertNotIn('id="feedbackBtn"', header)
         self.assertIn('id="probeVideoDuration"', settings)
         self.assertIn('id="probeVideoAudio"', settings)
+        self.assertIn('id="showAdultThemes"', settings)
+        self.assertIn("显示成人类主题标签", settings)
         self.assertIn("反馈问题", settings)
         self.assertIn("overflow: auto", extract_css_rule(html, ".settings-panel .modal-info"))
         self.assertIn("settings-panel", settings)
