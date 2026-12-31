@@ -17,9 +17,19 @@ class TaxonomyBackfillTests(unittest.TestCase):
 
     def test_adult_label_ignores_ordinary_words(self) -> None:
         for rel in ("成人/a.mp4", "AV/a.mp4", "收藏/成人电影.mp4", "r18/a.mp4"):
-            self.assertIn("成人", classify_video_taxonomy(rel)[0], rel)
+            self.assertIn("AV", classify_video_taxonomy(rel)[0], rel)
+        self.assertIn("多人", classify_video_taxonomy("收藏/3P双飞.mp4")[0])
+        self.assertIn("里番", classify_video_taxonomy("动画/里番合集.mp4")[0])
+        self.assertIn("自慰", classify_video_taxonomy("收藏/自慰特辑.mp4")[0])
+        self.assertIn("AV", classify_video_taxonomy("收藏/無碼特輯.mp4")[0])
+        self.assertIn("多人", classify_video_taxonomy("收藏/雙飛合集.mp4")[0])
+        self.assertIn("里番", classify_video_taxonomy("動畫/裏番合集.mp4")[0])
+        self.assertIn("重口", classify_video_taxonomy("收藏/亂倫調教.mp4")[0])
+        self.assertIn("自慰", classify_video_taxonomy("收藏/打飛機.mp4")[0])
         for rel in ("家庭录像/成人礼.mp4", "长大成人.mp4", "test.av1.mp4", "av 测试.mp4"):
-            self.assertNotIn("成人", classify_video_taxonomy(rel)[0], rel)
+            themes = classify_video_taxonomy(rel)[0]
+            self.assertNotIn("AV", themes, rel)
+            self.assertNotIn("成人", themes, rel)
 
     def test_old_rows_are_reclassified_when_catalog_is_opened(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
