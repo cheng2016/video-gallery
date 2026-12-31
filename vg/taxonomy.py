@@ -10,18 +10,18 @@ import re
 import unicodedata
 from pathlib import PurePath
 
-TAXONOMY_VERSION = 9
+TAXONOMY_VERSION = 12
 
 # 只在目录名完全相同时才算数的词：单独出现在片名里太容易误判（成人礼、长大成人）。
-# 「成人」总标签已拆成 AV/里番/情色/多人/重口/自慰；目录名仍叫 成人/AV 的归到 AV。
-# 简繁不互通，文件夹专用词也要同时写繁体。
+# 「成人」总标签已拆成 AV/情色/多人/重口/自慰 + 二次判定的伦理；目录名仍叫 成人/AV 的归到 AV。
+# 简繁/日文不自动互通，文件夹专用词也要写全。
 FOLDER_ONLY_KEYS: dict[str, frozenset[str]] = {
-    "AV": frozenset({"成人", "av"}),
-    "里番": frozenset({"里番", "裏番", "裡番"}),
-    "多人": frozenset({"多人"}),
+    "AV": frozenset({"成人", "av", "エロ", "アダルト", "里番", "裏番", "裡番", "エロアニメ"}),
+    "伦理": frozenset({"伦理", "倫理"}),
+    "多人": frozenset({"多人", "乱交"}),
     "情色": frozenset({"情色", "三级", "三級"}),
-    "重口": frozenset({"重口"}),
-    "自慰": frozenset({"自慰"}),
+    "重口": frozenset({"重口", "陵辱", "凌辱"}),
+    "自慰": frozenset({"自慰", "オナニー"}),
 }
 
 # Broad content subjects.  Keep this intentionally smaller and more stable
@@ -61,13 +61,17 @@ THEME_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 # 成人类主题单独维护：以后只改这里。设置开关关闭时筛选条不展示这些标签。
-# 简繁字不自动转换，凡字形不同的都要成对写上。可同时命中多个（主题上限仍是 4）。
+# 简繁/日文不自动转换，凡字形不同的都要写全。可同时命中多个（主题上限仍是 4）。
+#
+# 「伦理」是二次判定：先命中下面任一成人标签后，再用近亲词表打伦理。
+# 避免「母女情深」这类普通片被近亲形容词误伤。
 ADULT_THEME_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("AV", (
+        # 中文/英文
         "成人片", "成人影片", "成人电影", "成人電影", "成人视频", "成人視頻",
-        "无码", "無碼", "有码", "有碼", "18禁",
+        "无码", "無碼", "有码", "有碼", "18禁", "伦理片", "倫理片",
         "r18", "r-18", "nsfw", "porn", "jav", "xxx",
-        "榨精", "好色", "抽插", "高潮", "菊花", "啪啪", "鸡巴", "雞巴", "爆操",
+        "榨精", "好色", "抽插", "高潮", "啪啪", "鸡巴", "雞巴", "爆操",
         "性欲", "性慾", "巨乳", "母狗", "勃起", "裸体", "裸體", "淫荡", "淫蕩", "超色",
         "后入", "後入", "口交", "乳交", "足交", "肛交", "深喉", "颜射", "顏射",
         "中出", "内射", "內射", "潮吹", "射精", "精液", "呻吟", "露出",
@@ -75,25 +79,52 @@ ADULT_THEME_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "骚穴", "騷穴", "灌满", "灌滿", "魅惑", "魅魔", "女仆", "女僕",
         "女神", "野兽", "野獸", "侮辱", "诱惑", "誘惑", "刺激",
         "欲望", "慾望", "舔狗", "约炮", "約炮", "炮友", "性爱", "性愛", "做爱", "做愛",
+        # 原里番/动画向也先归 AV，再由近亲词二次打伦理
+        "里番", "裏番", "裡番", "工口", "hentai",
+        "エロアニメ", "成人向け", "同人誌", "二次元エロ",
+        # 日语（常见片名词）
+        "エロ", "アダルト", "無修正", "有修正", "中出し", "顔射", "口内射精",
+        "フェラ", "フェラチオ", "パイズリ", "手コキ", "足コキ", "アナル",
+        "潮吹き", "絶頂", "挿入", "発射", "セックス", "生ハメ", "ハメ撮り",
+        "爆乳", "美乳", "盗撮", "風俗", "ソープ", "デリヘル", "素人",
     )),
-    ("里番", ("里番", "裏番", "裡番", "工口", "hentai")),
-    ("情色", ("情色", "色情", "三级片", "性幻想", "三級片", "erotic", "激情")),
+    ("情色", (
+        "情色", "色情", "三级片", "性幻想", "三級片", "erotic", "激情",
+        "セクシー", "官能",
+    )),
     ("多人", (
         "多人", "双飞", "雙飛", "双奸", "雙奸", "雙姦",
         "轮奸", "輪奸", "輪姦", "群交", "2P", "3P", "4P",
+        "乱交", "ハーレム",
     )),
     ("重口", (
-        "重口", "乱伦", "亂倫", "母女", "调教", "調教", "幼奸", "幼姦", "萝莉", "蘿莉",
-        "捆绑", "捆綁", "绿帽", "綠帽", "ntr", "性奴", "性虐", "SM",
+        "重口", "乱伦", "亂倫", "调教", "調教", "幼奸", "幼姦", "萝莉", "蘿莉",
+        "捆绑", "捆綁", "绿帽", "綠帽", "ntr", "性奴", "性虐", "SM", "菊花", "爆菊",
+        "近親相姦", "近亲相奸", "緊縛", "拘束", "陵辱", "凌辱", "肉便器", "孕ませ", "寝取られ",
     )),
     ("自慰", (
         "自慰", "手淫", "自摸", "打飞机", "打飛機",
         "onanie", "masturbation", "solo", "挑逗",
+        "オナニー", "オナニ",
     )),
 )
 
-THEME_DEFS = THEME_DEFS + ADULT_THEME_DEFS
-ADULT_THEME_LABELS: frozenset[str] = frozenset(name for name, _ in ADULT_THEME_DEFS)
+# 伦理：仅在已命中其他成人类标签（或目录就是伦理）后再匹配近亲词。
+ETHICS_THEME_LABEL = "伦理"
+ETHICS_KEYWORDS: tuple[str, ...] = (
+    "伦理", "倫理", "乱伦", "亂倫", "近亲", "近親", "近亲相奸", "近親相姦",
+    "母女", "父女", "母子", "父子", "兄妹", "姐弟", "兄妹恋", "姐弟恋",
+    "继母", "繼母", "继父", "繼父", "婆婆", "公公", "儿媳", "兒媳", "女婿",
+    "姑侄", "叔侄", "舅甥", "姨妈", "姨媽", "叔叔", "伯伯",
+    "亲妹", "親妹", "亲姐", "親姐", "亲弟", "親弟", "亲哥", "親哥",
+    "内亲", "內親", "血亲", "血親", "骨肉",
+)
+
+THEME_DEFS = THEME_DEFS + ADULT_THEME_DEFS + ((ETHICS_THEME_LABEL, ETHICS_KEYWORDS),)
+ADULT_THEME_LABELS: frozenset[str] = frozenset(
+    name for name, _ in ADULT_THEME_DEFS
+) | {ETHICS_THEME_LABEL}
+PRIMARY_ADULT_THEME_LABELS: frozenset[str] = frozenset(name for name, _ in ADULT_THEME_DEFS)
 
 # Narrative settings/contexts, deliberately separate from content subjects.
 BACKGROUND_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -142,10 +173,17 @@ def _compile_axis(definitions):
 
 _THEME_RULES = _compile_axis(THEME_DEFS)
 _BACKGROUND_RULES = _compile_axis(BACKGROUND_DEFS)
+_ETHICS_KEYS = frozenset(_norm(key) for key in ETHICS_KEYWORDS if key)
+_ETHICS_WORDS = frozenset(key for key in _ETHICS_KEYS if key.isascii() and " " not in key)
+_ETHICS_SUBSTRINGS = tuple(key for key in _ETHICS_KEYS if not key.isascii())
 
 
 def classify_video_taxonomy(rel: str, name: str = "") -> tuple[list[str], list[str]]:
-    """Both axes share path normalization, tokenization and scoring precedence."""
+    """Both axes share path normalization, tokenization and scoring precedence.
+
+    伦理是二次标签：先按普通/成人规则命中，仅当已属于成人类（或目录名就是伦理）
+    时，再用近亲词表补打「伦理」。
+    """
     normalized_rel = _norm((rel or "").replace("\\", "/"))
     filename = _norm(name or PurePath(normalized_rel).stem)
     parts = [part for part in normalized_rel.split("/") if part]
@@ -154,10 +192,12 @@ def classify_video_taxonomy(rel: str, name: str = "") -> tuple[list[str], list[s
     text = f"{' '.join(parts)} {filename}"
     tokens = set(_TOKEN_RE.findall(text))
 
-    def detect(rules, limit: int) -> list[str]:
+    def detect(rules, limit: int, skip_labels: frozenset[str] = frozenset()) -> list[str]:
         # Preserve definition order within each score, including ties at the limit.
         exact, direct, partial = [], [], []
         for label, keys, words, phrases, substrings in rules:
+            if label in skip_labels:
+                continue
             if not keys.isdisjoint(folders) or not FOLDER_ONLY_KEYS.get(label, frozenset()).isdisjoint(folders):
                 exact.append(label)
             elif not words.isdisjoint(tokens) or any(p.search(text) for p in phrases):
@@ -168,7 +208,27 @@ def classify_video_taxonomy(rel: str, name: str = "") -> tuple[list[str], list[s
                 partial.append(label)
         return (exact + direct + partial)[:limit]
 
-    return detect(_THEME_RULES, 4), detect(_BACKGROUND_RULES, 3)
+    themes = detect(_THEME_RULES, 4, skip_labels=frozenset({ETHICS_THEME_LABEL}))
+    backgrounds = detect(_BACKGROUND_RULES, 3)
+
+    ethics_folder = not FOLDER_ONLY_KEYS.get(ETHICS_THEME_LABEL, frozenset()).isdisjoint(folders)
+    primary_adult = any(label in PRIMARY_ADULT_THEME_LABELS for label in themes)
+    ethics_hit = (
+        ethics_folder
+        or not _ETHICS_WORDS.isdisjoint(tokens)
+        or any(key in filename for key in _ETHICS_SUBSTRINGS)
+        or any(key in folder_path for key in _ETHICS_SUBSTRINGS)
+    )
+    if (primary_adult or ethics_folder) and ethics_hit and ETHICS_THEME_LABEL not in themes:
+        # 伦理紧跟其他成人标签，仍遵守主题上限 4。
+        adult_pos = max(
+            (index for index, label in enumerate(themes) if label in PRIMARY_ADULT_THEME_LABELS),
+            default=-1,
+        )
+        insert_at = adult_pos + 1
+        themes = (themes[:insert_at] + [ETHICS_THEME_LABEL] + themes[insert_at:])[:4]
+
+    return themes, backgrounds
 
 
 def ensure_video_taxonomy(video: dict) -> tuple[list[str], list[str]]:

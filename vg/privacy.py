@@ -38,7 +38,7 @@ def full_logging_enabled() -> bool:
 
 
 def show_adult_themes_enabled() -> bool:
-    """Whether adult theme chips (AV/里番/…) appear in filters. Default OFF."""
+    """Whether adult theme chips (AV/伦理/…) appear in filters. Default OFF."""
     return bool(load_prefs().get("show_adult_themes", False))
 
 

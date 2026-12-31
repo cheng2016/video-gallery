@@ -198,7 +198,7 @@ class PrivacyModeTests(unittest.TestCase):
         rows = [
             {"id": "科幻", "name": "科幻", "count": 3},
             {"id": "AV", "name": "AV", "count": 2},
-            {"id": "里番", "name": "里番", "count": 1},
+            {"id": "伦理", "name": "伦理", "count": 1},
         ]
         self.assertEqual(
             [row["name"] for row in visible_theme_facets(rows)],
@@ -209,7 +209,7 @@ class PrivacyModeTests(unittest.TestCase):
         self.assertEqual(sanitize_theme_filter("AV"), "AV")
         self.assertEqual(
             [row["name"] for row in visible_theme_facets(rows)],
-            ["科幻", "AV", "里番"],
+            ["科幻", "AV", "伦理"],
         )
         set_privacy(show_adult_themes=False)
 
