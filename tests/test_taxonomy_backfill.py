@@ -47,6 +47,20 @@ class TaxonomyBackfillTests(unittest.TestCase):
         self.assertIn("自慰", classify_video_taxonomy("收藏/オナニー.mp4")[0])
         # 普通片名里的近亲词不能单独打伦理
         self.assertNotIn("伦理", classify_video_taxonomy("家庭录像/母女情深.mp4")[0])
+        # 易误伤弱词：单独出现不算，已是成人后才补标
+        for rel, banned in (
+            ("music/solo live.mp4", "自慰"),
+            ("动画/女仆咖啡.mp4", "AV"),
+            ("动作/野兽出击.mp4", "AV"),
+            ("动画/同人誌.mp4", "AV"),
+        ):
+            self.assertNotIn(banned, classify_video_taxonomy(rel)[0], rel)
+        self.assertIn("AV", classify_video_taxonomy("剧情/欲望都市.mp4")[0])
+        self.assertIn("重口", classify_video_taxonomy("收藏/SM专题.mp4")[0])
+        self.assertIn("自慰", classify_video_taxonomy("收藏/挑逗.mp4")[0])
+        weak_hit = classify_video_taxonomy("收藏/无码solo女仆.mp4")[0]
+        self.assertIn("AV", weak_hit)
+        self.assertIn("自慰", weak_hit)
         for rel in ("家庭录像/成人礼.mp4", "长大成人.mp4", "test.av1.mp4", "av 测试.mp4"):
             themes = classify_video_taxonomy(rel)[0]
             self.assertNotIn("AV", themes, rel)

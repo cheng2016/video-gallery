@@ -10,10 +10,10 @@ import re
 import unicodedata
 from pathlib import PurePath
 
-TAXONOMY_VERSION = 12
+TAXONOMY_VERSION = 14
 
 # 只在目录名完全相同时才算数的词：单独出现在片名里太容易误判（成人礼、长大成人）。
-# 「成人」总标签已拆成 AV/情色/多人/重口/自慰 + 二次判定的伦理；目录名仍叫 成人/AV 的归到 AV。
+# 「成人」总标签已拆成 AV/情色/多人/重口/自慰 + 二次判定的弱词/伦理；目录名仍叫 成人/AV 的归到 AV。
 # 简繁/日文不自动互通，文件夹专用词也要写全。
 FOLDER_ONLY_KEYS: dict[str, frozenset[str]] = {
     "AV": frozenset({"成人", "av", "エロ", "アダルト", "里番", "裏番", "裡番", "エロアニメ"}),
@@ -63,8 +63,9 @@ THEME_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
 # 成人类主题单独维护：以后只改这里。设置开关关闭时筛选条不展示这些标签。
 # 简繁/日文不自动转换，凡字形不同的都要写全。可同时命中多个（主题上限仍是 4）。
 #
-# 「伦理」是二次判定：先命中下面任一成人标签后，再用近亲词表打伦理。
-# 避免「母女情深」这类普通片被近亲形容词误伤。
+# 匹配分两档：
+# 1) ADULT_THEME_DEFS：强特征词，可直接判成人
+# 2) WEAK_ADULT_THEME_DEFS / ETHICS_KEYWORDS：易误伤词，仅当已是成人后再补标
 ADULT_THEME_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("AV", (
         # 中文/英文
@@ -76,12 +77,12 @@ ADULT_THEME_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "后入", "後入", "口交", "乳交", "足交", "肛交", "深喉", "颜射", "顏射",
         "中出", "内射", "內射", "潮吹", "射精", "精液", "呻吟", "露出",
         "痴女", "癡女", "痴汉", "癡漢", "熟女", "人妻", "肉棒", "巨根",
-        "骚穴", "騷穴", "灌满", "灌滿", "魅惑", "魅魔", "女仆", "女僕",
-        "女神", "野兽", "野獸", "侮辱", "诱惑", "誘惑", "刺激",
-        "欲望", "慾望", "舔狗", "约炮", "約炮", "炮友", "性爱", "性愛", "做爱", "做愛",
+        "骚穴", "騷穴", "灌满", "灌滿", "魅魔", "魅惑",
+        "侮辱", "诱惑", "誘惑", "刺激", "欲望", "慾望", "舔狗",
+        "约炮", "約炮", "炮友", "性爱", "性愛", "做爱", "做愛",
         # 原里番/动画向也先归 AV，再由近亲词二次打伦理
         "里番", "裏番", "裡番", "工口", "hentai",
-        "エロアニメ", "成人向け", "同人誌", "二次元エロ",
+        "エロアニメ", "成人向け", "二次元エロ",
         # 日语（常见片名词）
         "エロ", "アダルト", "無修正", "有修正", "中出し", "顔射", "口内射精",
         "フェラ", "フェラチオ", "パイズリ", "手コキ", "足コキ", "アナル",
@@ -90,7 +91,6 @@ ADULT_THEME_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("情色", (
         "情色", "色情", "三级片", "性幻想", "三級片", "erotic", "激情",
-        "セクシー", "官能",
     )),
     ("多人", (
         "多人", "双飞", "雙飛", "双奸", "雙奸", "雙姦",
@@ -104,9 +104,16 @@ ADULT_THEME_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
     )),
     ("自慰", (
         "自慰", "手淫", "自摸", "打飞机", "打飛機",
-        "onanie", "masturbation", "solo", "挑逗",
+        "onanie", "masturbation", "挑逗",
         "オナニー", "オナニ",
     )),
+)
+
+# 易误伤词：单独出现时不算；只有已命中其他成人强标签后才补对应标签。
+WEAK_ADULT_THEME_DEFS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("AV", ("女仆", "女僕", "女神", "野兽", "野獸", "同人誌")),
+    ("情色", ("セクシー", "官能")),
+    ("自慰", ("solo",)),
 )
 
 # 伦理：仅在已命中其他成人类标签（或目录就是伦理）后再匹配近亲词。
@@ -173,16 +180,50 @@ def _compile_axis(definitions):
 
 _THEME_RULES = _compile_axis(THEME_DEFS)
 _BACKGROUND_RULES = _compile_axis(BACKGROUND_DEFS)
+_WEAK_ADULT_RULES = _compile_axis(WEAK_ADULT_THEME_DEFS)
 _ETHICS_KEYS = frozenset(_norm(key) for key in ETHICS_KEYWORDS if key)
 _ETHICS_WORDS = frozenset(key for key in _ETHICS_KEYS if key.isascii() and " " not in key)
 _ETHICS_SUBSTRINGS = tuple(key for key in _ETHICS_KEYS if not key.isascii())
 
 
+def _keywords_hit(
+    *,
+    words: frozenset[str],
+    substrings: tuple[str, ...],
+    tokens: set[str],
+    filename: str,
+    folder_path: str,
+    phrases: tuple = (),
+    text: str = "",
+) -> bool:
+    if words and not words.isdisjoint(tokens):
+        return True
+    if phrases and any(p.search(text) for p in phrases):
+        return True
+    if any(key in filename for key in substrings):
+        return True
+    if any(key in folder_path for key in substrings):
+        return True
+    return False
+
+
+def _ensure_theme(themes: list[str], label: str, limit: int = 4) -> list[str]:
+    """追加主题；已满时优先挤掉非成人类，给二次成人标签留位。"""
+    if label in themes:
+        return themes
+    if len(themes) < limit:
+        return themes + [label]
+    for index in range(len(themes) - 1, -1, -1):
+        if themes[index] not in ADULT_THEME_LABELS:
+            return themes[:index] + [label] + themes[index + 1 :]
+    return themes[:-1] + [label]
+
+
 def classify_video_taxonomy(rel: str, name: str = "") -> tuple[list[str], list[str]]:
     """Both axes share path normalization, tokenization and scoring precedence.
 
-    伦理是二次标签：先按普通/成人规则命中，仅当已属于成人类（或目录名就是伦理）
-    时，再用近亲词表补打「伦理」。
+    成人匹配分两档：强词直接命中；弱词/近亲词仅在已是成人（或伦理目录）后再补标，
+    避免 solo/女仆/母女情深 等普通片名误伤。
     """
     normalized_rel = _norm((rel or "").replace("\\", "/"))
     filename = _norm(name or PurePath(normalized_rel).stem)
@@ -213,20 +254,32 @@ def classify_video_taxonomy(rel: str, name: str = "") -> tuple[list[str], list[s
 
     ethics_folder = not FOLDER_ONLY_KEYS.get(ETHICS_THEME_LABEL, frozenset()).isdisjoint(folders)
     primary_adult = any(label in PRIMARY_ADULT_THEME_LABELS for label in themes)
-    ethics_hit = (
-        ethics_folder
-        or not _ETHICS_WORDS.isdisjoint(tokens)
-        or any(key in filename for key in _ETHICS_SUBSTRINGS)
-        or any(key in folder_path for key in _ETHICS_SUBSTRINGS)
-    )
-    if (primary_adult or ethics_folder) and ethics_hit and ETHICS_THEME_LABEL not in themes:
-        # 伦理紧跟其他成人标签，仍遵守主题上限 4。
-        adult_pos = max(
-            (index for index, label in enumerate(themes) if label in PRIMARY_ADULT_THEME_LABELS),
-            default=-1,
-        )
-        insert_at = adult_pos + 1
-        themes = (themes[:insert_at] + [ETHICS_THEME_LABEL] + themes[insert_at:])[:4]
+    allow_secondary = primary_adult or ethics_folder
+
+    if allow_secondary:
+        for label, _keys, words, phrases, substrings in _WEAK_ADULT_RULES:
+            if label in themes:
+                continue
+            if _keywords_hit(
+                words=words,
+                substrings=substrings,
+                tokens=tokens,
+                filename=filename,
+                folder_path=folder_path,
+                phrases=phrases,
+                text=text,
+            ):
+                themes = _ensure_theme(themes, label)
+
+        ethics_hit = _keywords_hit(
+            words=_ETHICS_WORDS,
+            substrings=_ETHICS_SUBSTRINGS,
+            tokens=tokens,
+            filename=filename,
+            folder_path=folder_path,
+        ) or ethics_folder
+        if ethics_hit:
+            themes = _ensure_theme(themes, ETHICS_THEME_LABEL)
 
     return themes, backgrounds
 
